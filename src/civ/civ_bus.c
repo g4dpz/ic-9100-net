@@ -1,0 +1,149 @@
+#include "civ/civ_bus.h"
+
+#include <string.h>
+
+static uint32_t next_rand(uint32_t *state) {
+    uint32_t x = *state ? *state : 0x9100BEEFu;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
+}
+
+static void start_tx_now(civ_bus_t *bus, uint32_t now_ms) {
+    bus->echo_idx = 0;
+    bus->tx_start_ms = now_ms;
+    bus->backoff_active = false;
+    if (bus->cfg.write_fn) {
+        size_t written = bus->cfg.write_fn(bus->cfg.phy_ctx, bus->tx_buf, bus->tx_len);
+        if (written != bus->tx_len) {
+            bus->stats.tx_failures++;
+            bus->tx_in_flight = false;
+            return;
+        }
+    }
+    if (!bus->cfg.single_wire_echo) {
+        bus->tx_in_flight = false;
+        bus->stats.tx_frames++;
+    }
+}
+
+static void schedule_collision_retry(civ_bus_t *bus, uint32_t now_ms) {
+    bus->stats.collisions++;
+    civ_parser_reset(&bus->parser);
+
+    if (bus->retry_count < CIV_BUS_MAX_RETRIES) {
+        bus->retry_count++;
+        bus->stats.retries++;
+        uint32_t jitter = next_rand(&bus->prng_state) % 20u;
+        bus->backoff_until_ms = now_ms + CIV_BUS_BACKOFF_BASE_MS * bus->retry_count + jitter;
+        bus->backoff_active = true;
+    } else {
+        bus->tx_in_flight = false;
+        bus->backoff_active = false;
+        bus->stats.tx_failures++;
+    }
+}
+
+void civ_bus_init(civ_bus_t *bus, const civ_bus_config_t *cfg) {
+    if (!bus || !cfg) {
+        return;
+    }
+    memset(bus, 0, sizeof(*bus));
+    bus->cfg = *cfg;
+    bus->prng_state = 0x1C91007Cu;
+    civ_parser_init(&bus->parser);
+}
+
+bool civ_bus_is_busy(const civ_bus_t *bus) {
+    return bus && (bus->tx_in_flight || bus->backoff_active);
+}
+
+bool civ_bus_send_frame(civ_bus_t *bus, const civ_frame_t *frame, uint8_t preamble_count,
+                        uint32_t now_ms) {
+    if (!bus || !frame || civ_bus_is_busy(bus)) {
+        return false;
+    }
+    size_t len = civ_frame_encode_with_preamble(frame, preamble_count, bus->tx_buf, sizeof(bus->tx_buf));
+    if (len == 0) {
+        return false;
+    }
+    bus->tx_len = len;
+    bus->retry_count = 0;
+    bus->tx_in_flight = true;
+    start_tx_now(bus, now_ms);
+    return true;
+}
+
+void civ_bus_poll(civ_bus_t *bus, uint32_t now_ms) {
+    if (!bus) {
+        return;
+    }
+
+    /* Handle pending collision retry backoff */
+    if (bus->backoff_active) {
+        if ((int32_t)(now_ms - bus->backoff_until_ms) >= 0) {
+            start_tx_now(bus, now_ms);
+        }
+    }
+
+    /* Read available bytes from PHY */
+    uint8_t rx_chunk[64];
+    size_t n = 0;
+    if (bus->cfg.read_fn) {
+        n = bus->cfg.read_fn(bus->cfg.phy_ctx, rx_chunk, sizeof(rx_chunk));
+    }
+
+    for (size_t i = 0; i < n; ++i) {
+        uint8_t b = rx_chunk[i];
+
+        /* Strip single-wire echo and detect bus collisions during active TX */
+        if (bus->tx_in_flight && !bus->backoff_active && bus->cfg.single_wire_echo) {
+            if (b == CIV_COLLISION_JAM || b != bus->tx_buf[bus->echo_idx]) {
+                schedule_collision_retry(bus, now_ms);
+                /* If the colliding byte wasn't a jam byte, feed it to parser in case
+                 * another node started a valid frame */
+                if (b != CIV_COLLISION_JAM) {
+                    civ_frame_t f;
+                    if (civ_parser_feed(&bus->parser, b, &f) == CIV_PARSE_FRAME_READY) {
+                        bus->stats.rx_frames++;
+                        if (bus->cfg.rx_cb) {
+                            bus->cfg.rx_cb(bus->cfg.rx_ctx, &f);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            bus->echo_idx++;
+            bus->stats.echo_bytes_stripped++;
+            if (bus->echo_idx >= bus->tx_len) {
+                bus->tx_in_flight = false;
+                bus->stats.tx_frames++;
+            }
+            continue;
+        }
+
+        /* Normal RX byte -> frame parser */
+        civ_frame_t frame;
+        civ_parse_result_t res = civ_parser_feed(&bus->parser, b, &frame);
+        if (res == CIV_PARSE_FRAME_READY) {
+            bus->stats.rx_frames++;
+            if (bus->cfg.rx_cb) {
+                bus->cfg.rx_cb(bus->cfg.rx_ctx, &frame);
+            }
+        } else if (res == CIV_PARSE_COLLISION) {
+            bus->stats.collisions++;
+        } else if (res == CIV_PARSE_ERROR) {
+            bus->stats.parse_errors++;
+        }
+    }
+
+    /* Echo timeout watchdog (e.g., bus disconnected or shorted) */
+    if (bus->tx_in_flight && !bus->backoff_active && bus->cfg.single_wire_echo) {
+        if ((now_ms - bus->tx_start_ms) > CIV_BUS_ECHO_TIMEOUT_MS) {
+            schedule_collision_retry(bus, now_ms);
+        }
+    }
+}

@@ -1,0 +1,40 @@
+; Full-Duplex 16-bit Stereo Philips I2S Master for RP2040 PIO0
+;
+; Side-set pins (2 bits, consecutive):
+;   bit 0 (base + 0): BCLK  (GP7)
+;   bit 1 (base + 1): LRCLK (GP8)
+; OUT pin: DOUT (GP9) -> External I2S DAC (TX audio to IC-9100 ACC MOD)
+; IN  pin: DIN  (GP10) <- External I2S ADC (RX audio from IC-9100 ACC AF OUT)
+;
+; Timing:
+;   - Exactly 4 PIO cycles per BCLK (2 LOW, 2 HIGH = 50.0% duty cycle).
+;   - 32 BCLKs per stereo frame -> 128 PIO cycles per sample.
+;   - Philips I2S 1-BCLK lead: LRCLK transitions on falling edge of bit 15 (LSB).
+;   - FIFO format: 32-bit word [Left:16][Right:16], MSB-first, autopull/autopush 32.
+
+.program i2s_duplex_16bit
+.side_set 2
+
+    set x, 14           side 0b01 ; Prime 15-bit Left loop
+
+.wrap_target
+left_loop:
+    out pins, 1         side 0b00 [1] ; Falling BCLK: shift out Left bit (0..14)
+    in  pins, 1         side 0b01     ; Rising BCLK:  sample Left bit (0..14)
+    jmp x-- left_loop   side 0b01     ; Hold BCLK high
+
+    ; Left bit 15 (LSB): LRCLK flips 0 -> 1 on falling BCLK (Philips I2S lead)
+    out pins, 1         side 0b10 [1]
+    in  pins, 1         side 0b11
+    set x, 14           side 0b11     ; Prime 15-bit Right loop
+
+right_loop:
+    out pins, 1         side 0b10 [1] ; Falling BCLK: shift out Right bit (0..14)
+    in  pins, 1         side 0b11     ; Rising BCLK:  sample Right bit (0..14)
+    jmp x-- right_loop  side 0b11     ; Hold BCLK high
+
+    ; Right bit 15 (LSB): LRCLK flips 1 -> 0 on falling BCLK (Philips I2S lead)
+    out pins, 1         side 0b00 [1]
+    in  pins, 1         side 0b01
+    set x, 14           side 0b01     ; Prime 15-bit Left loop
+.wrap
