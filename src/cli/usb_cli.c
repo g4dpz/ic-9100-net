@@ -220,8 +220,8 @@ static void cmd_civ(cli_state_t *cli, char *sub, char *arg) {
         cli_printf(cli, "Usage: civ <freq <hz>|mode <usb|lsb|cw|fm|am>|ptt <0|1>|power <0|1>|meter|raw <hex>>\r\n");
         return;
     }
-    uint8_t to = cli->env.cfg->civ_radio_addr;
-    uint8_t from = cli->env.cfg->civ_ctrl_addr;
+    uint8_t to = cli->env.active_civ_addr ? cli->env.active_civ_addr : cli->env.cfg->civ_radio_addr;
+    uint8_t from = cli->env.active_ctrl_addr ? cli->env.active_ctrl_addr : cli->env.cfg->civ_ctrl_addr;
     civ_frame_t f;
     uint8_t pre = 2u;
 
