@@ -234,6 +234,7 @@ static void test_bus_urgent_unkey_while_busy_and_colliding(void) {
     ic9100_build_set_ptt(&unkey, 0x7Cu, 0xE0u, false);
     TEST_ASSERT(!civ_bus_send_frame(&bus, &unkey, 2u, now));
     TEST_ASSERT(civ_bus_send_urgent(&bus, &unkey, 2u, now));
+    TEST_ASSERT_EQ(civ_bus_urgent_status(&bus), CIV_URGENT_PENDING);
 
     /* Pump bus through collision backoff + normal completion + urgent dispatch */
     for (int i = 0; i < 30; ++i) {
@@ -244,6 +245,18 @@ static void test_bus_urgent_unkey_while_busy_and_colliding(void) {
     /* Radio MUST be unkeyed even though bus was busy & colliding when unkey fired */
     TEST_ASSERT(!radio.state.tx_active);
     TEST_ASSERT(!civ_bus_is_busy(&bus));
+    TEST_ASSERT_EQ(civ_bus_urgent_status(&bus), CIV_URGENT_SUCCEEDED);
+
+    /* Verify urgent failure status when all retries fail (e.g. shorted/disconnected bus) */
+    radio.echo_enabled = false;
+    TEST_ASSERT(civ_bus_send_urgent(&bus, &unkey, 2u, now));
+    TEST_ASSERT_EQ(civ_bus_urgent_status(&bus), CIV_URGENT_PENDING);
+    for (int i = 0; i < 60; ++i) {
+        now += 20u;
+        civ_bus_poll(&bus, now);
+    }
+    TEST_ASSERT_EQ(civ_bus_urgent_status(&bus), CIV_URGENT_FAILED);
+    radio.echo_enabled = true;
 
     /* Oversized urgent frames (preambles + header + max payload > CIV_MAX_WIRE_LEN) must be
      * rejected consistently both when idle and while busy. */

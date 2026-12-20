@@ -11,6 +11,27 @@ static uint32_t next_rand(uint32_t *state) {
     return x;
 }
 
+static void complete_tx_success(civ_bus_t *bus) {
+    bool was_urgent = bus->tx_is_urgent;
+    bus->tx_in_flight = false;
+    bus->tx_is_urgent = false;
+    bus->stats.tx_frames++;
+    if (was_urgent && !bus->urgent_pending) {
+        bus->urgent_status = CIV_URGENT_SUCCEEDED;
+    }
+}
+
+static void complete_tx_failure(civ_bus_t *bus) {
+    bool was_urgent = bus->tx_is_urgent;
+    bus->tx_in_flight = false;
+    bus->tx_is_urgent = false;
+    bus->backoff_active = false;
+    bus->stats.tx_failures++;
+    if (was_urgent && !bus->urgent_pending) {
+        bus->urgent_status = CIV_URGENT_FAILED;
+    }
+}
+
 static void start_tx_now(civ_bus_t *bus, uint32_t now_ms) {
     bus->echo_idx = 0;
     bus->tx_start_ms = now_ms;
@@ -18,14 +39,12 @@ static void start_tx_now(civ_bus_t *bus, uint32_t now_ms) {
     if (bus->cfg.write_fn) {
         size_t written = bus->cfg.write_fn(bus->cfg.phy_ctx, bus->tx_buf, bus->tx_len);
         if (written != bus->tx_len) {
-            bus->stats.tx_failures++;
-            bus->tx_in_flight = false;
+            complete_tx_failure(bus);
             return;
         }
     }
     if (!bus->cfg.single_wire_echo) {
-        bus->tx_in_flight = false;
-        bus->stats.tx_frames++;
+        complete_tx_success(bus);
     }
 }
 
@@ -40,9 +59,7 @@ static void schedule_collision_retry(civ_bus_t *bus, uint32_t now_ms) {
         bus->backoff_until_ms = now_ms + CIV_BUS_BACKOFF_BASE_MS * bus->retry_count + jitter;
         bus->backoff_active = true;
     } else {
-        bus->tx_in_flight = false;
-        bus->backoff_active = false;
-        bus->stats.tx_failures++;
+        complete_tx_failure(bus);
     }
 }
 
@@ -60,15 +77,23 @@ bool civ_bus_is_busy(const civ_bus_t *bus) {
     return bus && (bus->tx_in_flight || bus->backoff_active || bus->urgent_pending);
 }
 
+civ_urgent_status_t civ_bus_urgent_status(const civ_bus_t *bus) {
+    return bus ? bus->urgent_status : CIV_URGENT_IDLE;
+}
+
 static bool begin_frame_tx(civ_bus_t *bus, const civ_frame_t *frame, uint8_t preamble_count,
-                           uint32_t now_ms) {
+                           bool is_urgent, uint32_t now_ms) {
     size_t len = civ_frame_encode_with_preamble(frame, preamble_count, bus->tx_buf, sizeof(bus->tx_buf));
     if (len == 0) {
+        if (is_urgent) {
+            bus->urgent_status = CIV_URGENT_FAILED;
+        }
         return false;
     }
     bus->tx_len = len;
     bus->retry_count = 0;
     bus->tx_in_flight = true;
+    bus->tx_is_urgent = is_urgent;
     start_tx_now(bus, now_ms);
     return true;
 }
@@ -80,7 +105,7 @@ static void dispatch_urgent_if_idle(civ_bus_t *bus, uint32_t now_ms) {
     civ_frame_t f = bus->urgent_frame;
     uint8_t pre = bus->urgent_preambles;
     bus->urgent_pending = false;
-    (void)begin_frame_tx(bus, &f, pre, now_ms);
+    (void)begin_frame_tx(bus, &f, pre, true, now_ms);
 }
 
 bool civ_bus_send_frame(civ_bus_t *bus, const civ_frame_t *frame, uint8_t preamble_count,
@@ -88,7 +113,7 @@ bool civ_bus_send_frame(civ_bus_t *bus, const civ_frame_t *frame, uint8_t preamb
     if (!bus || !frame || civ_bus_is_busy(bus)) {
         return false;
     }
-    return begin_frame_tx(bus, frame, preamble_count, now_ms);
+    return begin_frame_tx(bus, frame, preamble_count, false, now_ms);
 }
 
 bool civ_bus_send_urgent(civ_bus_t *bus, const civ_frame_t *frame, uint8_t preamble_count,
@@ -101,9 +126,10 @@ bool civ_bus_send_urgent(civ_bus_t *bus, const civ_frame_t *frame, uint8_t pream
     if (encoded_len > sizeof(bus->tx_buf)) {
         return false;
     }
+    bus->urgent_status = CIV_URGENT_PENDING;
     if (!bus->tx_in_flight && !bus->backoff_active) {
         bus->urgent_pending = false;
-        return begin_frame_tx(bus, frame, eff_pre, now_ms);
+        return begin_frame_tx(bus, frame, eff_pre, true, now_ms);
     }
     bus->urgent_frame = *frame;
     bus->urgent_preambles = eff_pre;
@@ -154,8 +180,7 @@ void civ_bus_poll(civ_bus_t *bus, uint32_t now_ms) {
             bus->echo_idx++;
             bus->stats.echo_bytes_stripped++;
             if (bus->echo_idx >= bus->tx_len) {
-                bus->tx_in_flight = false;
-                bus->stats.tx_frames++;
+                complete_tx_success(bus);
             }
             continue;
         }

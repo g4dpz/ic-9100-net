@@ -36,6 +36,13 @@ typedef struct {
     uint32_t tx_failures;
 } civ_bus_stats_t;
 
+typedef enum {
+    CIV_URGENT_IDLE = 0,
+    CIV_URGENT_PENDING,
+    CIV_URGENT_SUCCEEDED,
+    CIV_URGENT_FAILED
+} civ_urgent_status_t;
+
 typedef struct {
     civ_bus_config_t cfg;
     civ_parser_t     parser;
@@ -43,6 +50,7 @@ typedef struct {
 
     /* Active TX echo-tracking & retry state */
     bool             tx_in_flight;
+    bool             tx_is_urgent;
     bool             backoff_active;
     uint8_t          tx_buf[CIV_MAX_WIRE_LEN];
     size_t           tx_len;
@@ -53,13 +61,15 @@ typedef struct {
     uint32_t         prng_state;
 
     /* Priority urgent frame slot (e.g. emergency PTT unkey 1C 00 00) */
-    bool             urgent_pending;
-    civ_frame_t      urgent_frame;
-    uint8_t          urgent_preambles;
+    bool                urgent_pending;
+    civ_urgent_status_t urgent_status;
+    civ_frame_t         urgent_frame;
+    uint8_t             urgent_preambles;
 } civ_bus_t;
 
 void civ_bus_init(civ_bus_t *bus, const civ_bus_config_t *cfg);
 bool civ_bus_is_busy(const civ_bus_t *bus);
+civ_urgent_status_t civ_bus_urgent_status(const civ_bus_t *bus);
 
 /* Queue a single frame onto the single-wire CI-V bus. Returns false if busy or invalid. */
 bool civ_bus_send_frame(civ_bus_t *bus, const civ_frame_t *frame, uint8_t preamble_count,
