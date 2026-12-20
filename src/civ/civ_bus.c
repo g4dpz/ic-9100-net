@@ -57,14 +57,11 @@ void civ_bus_init(civ_bus_t *bus, const civ_bus_config_t *cfg) {
 }
 
 bool civ_bus_is_busy(const civ_bus_t *bus) {
-    return bus && (bus->tx_in_flight || bus->backoff_active);
+    return bus && (bus->tx_in_flight || bus->backoff_active || bus->urgent_pending);
 }
 
-bool civ_bus_send_frame(civ_bus_t *bus, const civ_frame_t *frame, uint8_t preamble_count,
-                        uint32_t now_ms) {
-    if (!bus || !frame || civ_bus_is_busy(bus)) {
-        return false;
-    }
+static bool begin_frame_tx(civ_bus_t *bus, const civ_frame_t *frame, uint8_t preamble_count,
+                           uint32_t now_ms) {
     size_t len = civ_frame_encode_with_preamble(frame, preamble_count, bus->tx_buf, sizeof(bus->tx_buf));
     if (len == 0) {
         return false;
@@ -73,6 +70,39 @@ bool civ_bus_send_frame(civ_bus_t *bus, const civ_frame_t *frame, uint8_t preamb
     bus->retry_count = 0;
     bus->tx_in_flight = true;
     start_tx_now(bus, now_ms);
+    return true;
+}
+
+static void dispatch_urgent_if_idle(civ_bus_t *bus, uint32_t now_ms) {
+    if (!bus->urgent_pending || bus->tx_in_flight || bus->backoff_active) {
+        return;
+    }
+    civ_frame_t f = bus->urgent_frame;
+    uint8_t pre = bus->urgent_preambles;
+    bus->urgent_pending = false;
+    (void)begin_frame_tx(bus, &f, pre, now_ms);
+}
+
+bool civ_bus_send_frame(civ_bus_t *bus, const civ_frame_t *frame, uint8_t preamble_count,
+                        uint32_t now_ms) {
+    if (!bus || !frame || civ_bus_is_busy(bus)) {
+        return false;
+    }
+    return begin_frame_tx(bus, frame, preamble_count, now_ms);
+}
+
+bool civ_bus_send_urgent(civ_bus_t *bus, const civ_frame_t *frame, uint8_t preamble_count,
+                         uint32_t now_ms) {
+    if (!bus || !frame || frame->data_len > CIV_MAX_DATA_LEN) {
+        return false;
+    }
+    if (!bus->tx_in_flight && !bus->backoff_active) {
+        bus->urgent_pending = false;
+        return begin_frame_tx(bus, frame, preamble_count, now_ms);
+    }
+    bus->urgent_frame = *frame;
+    bus->urgent_preambles = preamble_count;
+    bus->urgent_pending = true;
     return true;
 }
 
@@ -146,4 +176,7 @@ void civ_bus_poll(civ_bus_t *bus, uint32_t now_ms) {
             schedule_collision_retry(bus, now_ms);
         }
     }
+
+    /* Immediately transmit any latched urgent frame (e.g. emergency PTT unkey) once idle */
+    dispatch_urgent_if_idle(bus, now_ms);
 }

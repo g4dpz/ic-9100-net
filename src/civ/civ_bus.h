@@ -51,6 +51,11 @@ typedef struct {
     uint32_t         tx_start_ms;
     uint32_t         backoff_until_ms;
     uint32_t         prng_state;
+
+    /* Priority urgent frame slot (e.g. emergency PTT unkey 1C 00 00) */
+    bool             urgent_pending;
+    civ_frame_t      urgent_frame;
+    uint8_t          urgent_preambles;
 } civ_bus_t;
 
 void civ_bus_init(civ_bus_t *bus, const civ_bus_config_t *cfg);
@@ -59,6 +64,11 @@ bool civ_bus_is_busy(const civ_bus_t *bus);
 /* Queue a single frame onto the single-wire CI-V bus. Returns false if busy or invalid. */
 bool civ_bus_send_frame(civ_bus_t *bus, const civ_frame_t *frame, uint8_t preamble_count,
                         uint32_t now_ms);
+
+/* Send a priority frame immediately if idle, or latch it into the urgent slot so it is
+ * dispatched as soon as the current bus transaction completes (never dropped when busy). */
+bool civ_bus_send_urgent(civ_bus_t *bus, const civ_frame_t *frame, uint8_t preamble_count,
+                         uint32_t now_ms);
 
 /* Poll RX bytes, strip single-wire echoes, handle collisions/retries, and dispatch frames. */
 void civ_bus_poll(civ_bus_t *bus, uint32_t now_ms);

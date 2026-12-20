@@ -45,9 +45,11 @@ static spsc_ring_t g_q_aud_net_to_tx;
 
 static atomic_bool     g_link_up_atomic = false;
 static atomic_bool     g_session_active_atomic = false;
-static atomic_bool     g_tx_requested_atomic = false;
-static atomic_bool     g_tx_actual_atomic = false;
-static atomic_uint     g_last_hb_ms_atomic = 0;
+static atomic_bool     g_tx_requested_atomic = false;   /* Written only by Core 0 */
+static atomic_bool     g_force_unkey_atomic = false;    /* Core 0 -> Core 1 urgent unkey */
+static atomic_bool     g_tx_actual_atomic = false;      /* Written only by Core 1 */
+static atomic_uint     g_wdg_trip_seq_atomic = 0;       /* Core 1 -> Core 0 unkey sync */
+static atomic_uint     g_hb_seq_atomic = 0;             /* Core 0 -> Core 1 monotonic heartbeat */
 
 /* Core 0 objects */
 static app_config_t      g_cfg;
@@ -86,15 +88,24 @@ static void core1_on_civ_from_radio(void *ctx, const civ_frame_t *frame) {
     spsc_ring_push(&g_q_civ_from_radio, frame);
 }
 
-static void core1_force_emergency_unkey(uint32_t t_ms) {
+static void core1_force_emergency_unkey(uint32_t t_ms, bool notify_trip) {
+    /* Immediately drop hardware PTT and mute TX audio */
+    g_tx_wdg.tx_active = false;
     set_hw_ptt(false);
     hdx_audio_set_tx(&g_hdx, false);
-    atomic_store_explicit(&g_tx_requested_atomic, false, memory_order_release);
     atomic_store_explicit(&g_tx_actual_atomic, false, memory_order_release);
 
+    /* Discard any stale queued CI-V commands (prevents a queued 1C 00 01 from re-keying) */
+    spsc_ring_reset(&g_q_civ_to_radio);
+
+    /* Latch priority CI-V unkey (1C 00 00) so it is never dropped even if bus is busy */
     civ_frame_t unkey;
     ic9100_build_set_ptt(&unkey, g_cfg.civ_radio_addr, g_cfg.civ_ctrl_addr, false);
-    civ_bus_send_frame(&g_civ_bus, &unkey, 2u, t_ms);
+    (void)civ_bus_send_urgent(&g_civ_bus, &unkey, 2u, t_ms);
+
+    if (notify_trip) {
+        atomic_fetch_add_explicit(&g_wdg_trip_seq_atomic, 1u, memory_order_release);
+    }
 }
 
 static void core1_entry(void) {
@@ -121,6 +132,9 @@ static void core1_entry(void) {
     int16_t dac_buf[AUDIO_FRAME_SAMPLES];
     memset(dac_buf, 0, sizeof(dac_buf));
 
+    unsigned last_hb_seq = 0;
+    bool tx_latched_off = false;
+
     while (true) {
         uint32_t t_ms = now_ms();
 
@@ -128,20 +142,32 @@ static void core1_entry(void) {
         bool link = atomic_load_explicit(&g_link_up_atomic, memory_order_acquire);
         bool sess = atomic_load_explicit(&g_session_active_atomic, memory_order_acquire);
         bool req_tx = atomic_load_explicit(&g_tx_requested_atomic, memory_order_acquire);
-        uint32_t hb = atomic_load_explicit(&g_last_hb_ms_atomic, memory_order_acquire);
+        unsigned hb_seq = atomic_load_explicit(&g_hb_seq_atomic, memory_order_acquire);
+
+        if (!req_tx) {
+            tx_latched_off = false;
+        }
 
         tx_watchdog_set_link(&g_tx_wdg, link);
         if (sess != g_tx_wdg.session_active) {
             tx_watchdog_set_session(&g_tx_wdg, sess, t_ms);
         }
-        if (hb != 0) {
-            tx_watchdog_heartbeat(&g_tx_wdg, hb);
+        if (hb_seq != last_hb_seq) {
+            last_hb_seq = hb_seq;
+            tx_watchdog_heartbeat(&g_tx_wdg, t_ms);
         }
 
-        if (req_tx != g_tx_wdg.tx_active) {
+        /* Handle urgent unkey requests from Core 0 (disconnect, CLI save/reboot, full queue) */
+        if (atomic_exchange_explicit(&g_force_unkey_atomic, false, memory_order_acq_rel)) {
+            tx_latched_off = true;
+            core1_force_emergency_unkey(t_ms, false);
+        } else if (req_tx && tx_latched_off) {
+            /* Stay safely unkeyed after a trip until PTT request returns to RX */
+        } else if (req_tx != g_tx_wdg.tx_active) {
             bool allowed = tx_watchdog_request_tx(&g_tx_wdg, req_tx, t_ms);
             if (!allowed && req_tx) {
-                core1_force_emergency_unkey(t_ms);
+                tx_latched_off = true;
+                core1_force_emergency_unkey(t_ms, true);
             } else {
                 set_hw_ptt(g_tx_wdg.tx_active);
                 hdx_audio_set_tx(&g_hdx, g_tx_wdg.tx_active);
@@ -151,7 +177,8 @@ static void core1_entry(void) {
 
         tx_unkey_reason_t trip = tx_watchdog_evaluate(&g_tx_wdg, t_ms);
         if (trip != TX_UNKEY_NONE) {
-            core1_force_emergency_unkey(t_ms);
+            tx_latched_off = true;
+            core1_force_emergency_unkey(t_ms, true);
         }
 
         /* 2. Drain network TX audio frames into jitter buffer */
@@ -168,7 +195,7 @@ static void core1_entry(void) {
             }
         }
 
-        /* 4. Service single-wire CI-V bus */
+        /* 4. Service single-wire CI-V bus (urgent unkey takes priority inside civ_bus_poll) */
         civ_bus_poll(&g_civ_bus, t_ms);
         if (!civ_bus_is_busy(&g_civ_bus)) {
             civ_tx_item_t tx_item;
@@ -183,14 +210,42 @@ static void core1_entry(void) {
  * Core 0: Network Callbacks, CLI & Main Loop
  * ============================================================================ */
 
+static void core0_request_safe_unkey_and_wait(uint32_t max_wait_ms) {
+    g_radio_state.tx_active = false;
+    atomic_store_explicit(&g_tx_requested_atomic, false, memory_order_release);
+    atomic_store_explicit(&g_force_unkey_atomic, true, memory_order_release);
+
+    uint32_t start = now_ms();
+    while ((now_ms() - start) < max_wait_ms) {
+        bool pending = atomic_load_explicit(&g_force_unkey_atomic, memory_order_acquire);
+        bool tx_now = atomic_load_explicit(&g_tx_actual_atomic, memory_order_acquire);
+        if (!pending && !tx_now) {
+            break;
+        }
+        sleep_ms(1);
+    }
+}
+
 static bool core0_queue_civ_to_radio(const civ_frame_t *frame, uint8_t preambles) {
+    civ_tx_item_t item = { .frame = *frame, .preambles = preambles };
+    if (!spsc_ring_push(&g_q_civ_to_radio, &item)) {
+        /* If an unkey command arrived while the queue is full, never drop it */
+        bool tx_on = false;
+        if (ic9100_decode_ptt(frame, &tx_on) && !tx_on) {
+            g_radio_state.tx_active = false;
+            atomic_store_explicit(&g_tx_requested_atomic, false, memory_order_release);
+            atomic_store_explicit(&g_force_unkey_atomic, true, memory_order_release);
+            return true;
+        }
+        return false;
+    }
+
     bool ptt_changed = false;
     ic9100_state_apply_frame(&g_radio_state, frame, &ptt_changed);
     if (ptt_changed) {
         atomic_store_explicit(&g_tx_requested_atomic, g_radio_state.tx_active, memory_order_release);
     }
-    civ_tx_item_t item = { .frame = *frame, .preambles = preambles };
-    return spsc_ring_push(&g_q_civ_to_radio, &item);
+    return true;
 }
 
 static void core0_on_civ_from_net(void *ctx, const uint8_t *raw_civ, size_t len) {
@@ -223,7 +278,9 @@ static void core0_on_session_change(void *ctx, bool connected) {
     (void)ctx;
     atomic_store_explicit(&g_session_active_atomic, connected, memory_order_release);
     if (!connected) {
+        g_radio_state.tx_active = false;
         atomic_store_explicit(&g_tx_requested_atomic, false, memory_order_release);
+        atomic_store_explicit(&g_force_unkey_atomic, true, memory_order_release);
     }
 }
 
@@ -240,10 +297,10 @@ static bool cli_send_civ(void *ctx, const civ_frame_t *frame, uint8_t preambles)
 
 static bool cli_save_cfg(void *ctx, const app_config_t *cfg) {
     (void)ctx;
-    /* Ensure radio is unkeyed and Core 1 is paused before erasing/programming XIP flash */
-    atomic_store_explicit(&g_tx_requested_atomic, false, memory_order_release);
-    set_hw_ptt(false);
+    /* Unkey cleanly via Core 1 (avoiding cross-core I2C races) before pausing Core 1 for flash */
+    core0_request_safe_unkey_and_wait(100u);
     multicore_lockout_start_blocking();
+    gpio_put(RADIO_PIN_PTT_OUT, 0);
     bool ok = app_config_save(cfg);
     multicore_lockout_end_blocking();
     return ok;
@@ -251,7 +308,9 @@ static bool cli_save_cfg(void *ctx, const app_config_t *cfg) {
 
 static void cli_reboot(void *ctx) {
     (void)ctx;
-    set_hw_ptt(false);
+    core0_request_safe_unkey_and_wait(100u);
+    multicore_lockout_start_blocking();
+    gpio_put(RADIO_PIN_PTT_OUT, 0);
     watchdog_reboot(0, 0, 50);
     while (true) {
         tight_loop_contents();
@@ -320,25 +379,37 @@ int main(void) {
 
     uint32_t last_led_ms = 0;
     bool led_state = false;
+    unsigned last_wdg_trip_seq = 0;
+    uint32_t last_ctrl_hb_ms = 0;
+    uint32_t last_aud_hb_ms = 0;
 
     while (true) {
         uint32_t t_ms = now_ms();
         watchdog_update();
+
+        /* Sync Core 0 cached PTT state if Core 1 TX watchdog tripped */
+        unsigned trip_seq = atomic_load_explicit(&g_wdg_trip_seq_atomic, memory_order_acquire);
+        if (trip_seq != last_wdg_trip_seq) {
+            last_wdg_trip_seq = trip_seq;
+            g_radio_state.tx_active = false;
+            atomic_store_explicit(&g_tx_requested_atomic, false, memory_order_release);
+        }
 
         /* 1. Poll W5500 Ethernet, DHCP, Icom LAN UDP (50001-50003) & optional raw TCP */
         w5500_net_poll(&g_net, &g_lan, t_ms);
         w5500_net_poll_raw_tcp(&g_net, core0_on_civ_from_net, NULL);
         icom_lan_server_tick(&g_lan, t_ms);
 
-        /* Update atomic link & heartbeat telemetry for Core 1 TX watchdog */
+        /* Update atomic link & monotonic heartbeat sequence for Core 1 TX watchdog */
         atomic_store_explicit(&g_link_up_atomic, g_net.link_up, memory_order_release);
         if (g_lan.logged_in) {
-            uint32_t latest_hb = g_lan.ch[ICOM_CH_CONTROL].last_rx_ms;
-            if (g_lan.ch[ICOM_CH_AUDIO].active &&
-                (int32_t)(g_lan.ch[ICOM_CH_AUDIO].last_rx_ms - latest_hb) > 0) {
-                latest_hb = g_lan.ch[ICOM_CH_AUDIO].last_rx_ms;
+            uint32_t ctrl_ms = g_lan.ch[ICOM_CH_CONTROL].last_rx_ms;
+            uint32_t aud_ms = g_lan.ch[ICOM_CH_AUDIO].active ? g_lan.ch[ICOM_CH_AUDIO].last_rx_ms : last_aud_hb_ms;
+            if (ctrl_ms != last_ctrl_hb_ms || aud_ms != last_aud_hb_ms) {
+                last_ctrl_hb_ms = ctrl_ms;
+                last_aud_hb_ms = aud_ms;
+                atomic_fetch_add_explicit(&g_hb_seq_atomic, 1u, memory_order_release);
             }
-            atomic_store_explicit(&g_last_hb_ms_atomic, latest_hb, memory_order_release);
         }
 
         /* 2. Forward CI-V replies/transceive frames from IC-9100 -> UDP 50002 & raw TCP */

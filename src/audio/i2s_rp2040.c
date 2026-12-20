@@ -9,6 +9,7 @@
 #include "hardware/irq.h"
 #include "hardware/pio.h"
 #include "hardware/pwm.h"
+#include "hardware/sync.h"
 
 #include <string.h>
 
@@ -40,10 +41,13 @@ static void __isr i2s_dma_irq_handler(void) {
         uint8_t finished = g_i2s->active_buf;
         uint8_t next = finished ^ 1u;
         g_i2s->active_buf = next;
+        g_i2s->finished_buf = finished;
 
-        /* Re-arm ping-pong DMA immediately for zero-gap streaming */
-        dma_channel_set_read_addr((uint)g_i2s->dma_tx_ch, g_i2s->tx_buf[next], true);
-        dma_channel_set_write_addr((uint)g_i2s->dma_rx_ch, g_i2s->rx_buf[next], true);
+        /* Re-arm ping-pong TX & RX DMA simultaneously for zero-gap streaming */
+        dma_channel_set_read_addr((uint)g_i2s->dma_tx_ch, g_i2s->tx_buf[next], false);
+        dma_channel_set_write_addr((uint)g_i2s->dma_rx_ch, g_i2s->rx_buf[next], false);
+        dma_start_channel_mask((1u << (uint)g_i2s->dma_tx_ch) | (1u << (uint)g_i2s->dma_rx_ch));
+        __dmb();
         g_i2s->frame_ready = true;
     }
 }
@@ -118,9 +122,10 @@ bool i2s_rp2040_poll_frame(i2s_rp2040_t *i2s,
     if (!i2s || !i2s->frame_ready) {
         return false;
     }
+    __dmb();
+    uint8_t ready_buf = i2s->finished_buf;
     i2s->frame_ready = false;
 
-    uint8_t ready_buf = i2s->active_buf ^ 1u;
     const uint32_t *rx_words = i2s->rx_buf[ready_buf];
     uint32_t *tx_words = i2s->tx_buf[ready_buf];
 

@@ -14,6 +14,7 @@ typedef struct {
     uint32_t tx_buf[2][AUDIO_FRAME_SAMPLES];
     uint32_t rx_buf[2][AUDIO_FRAME_SAMPLES];
     volatile uint8_t active_buf;
+    volatile uint8_t finished_buf;
     volatile bool    frame_ready;
 } i2s_rp2040_t;
 

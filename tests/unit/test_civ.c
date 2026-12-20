@@ -195,6 +195,57 @@ static void test_bus_echo_stripping_and_collision_retry(void) {
     TEST_ASSERT_EQ(radio.state.band[0].freq_hz, 7074000ULL);
 }
 
+static void test_bus_urgent_unkey_while_busy_and_colliding(void) {
+    mock_ic9100_t radio;
+    mock_ic9100_init(&radio, 0x7Cu);
+
+    bus_test_ctx_t rx_ctx;
+    memset(&rx_ctx, 0, sizeof(rx_ctx));
+    ic9100_state_init(&rx_ctx.state, 0x7Cu, 0xE0u);
+
+    civ_bus_t bus;
+    civ_bus_config_t cfg = {
+        .write_fn = mock_ic9100_phy_write,
+        .read_fn = mock_ic9100_phy_read,
+        .phy_ctx = &radio,
+        .rx_cb = on_civ_rx,
+        .rx_ctx = &rx_ctx,
+        .single_wire_echo = true
+    };
+    civ_bus_init(&bus, &cfg);
+
+    uint32_t now = 500u;
+
+    /* Put mock radio into TX first */
+    civ_frame_t ptt_on;
+    ic9100_build_set_ptt(&ptt_on, 0x7Cu, 0xE0u, true);
+    send_and_pump(&bus, &ptt_on, &now);
+    TEST_ASSERT(radio.state.tx_active);
+
+    /* Start a normal command that collides (leaving bus busy in backoff) */
+    radio.inject_next_collision = true;
+    civ_frame_t read_s;
+    ic9100_build_read_meter(&read_s, 0x7Cu, 0xE0u, IC9100_MTR_S_METER);
+    TEST_ASSERT(civ_bus_send_frame(&bus, &read_s, 2u, now));
+    TEST_ASSERT(civ_bus_is_busy(&bus));
+
+    /* Queue an urgent emergency PTT unkey while bus is busy (and normal send would fail) */
+    civ_frame_t unkey;
+    ic9100_build_set_ptt(&unkey, 0x7Cu, 0xE0u, false);
+    TEST_ASSERT(!civ_bus_send_frame(&bus, &unkey, 2u, now));
+    TEST_ASSERT(civ_bus_send_urgent(&bus, &unkey, 2u, now));
+
+    /* Pump bus through collision backoff + normal completion + urgent dispatch */
+    for (int i = 0; i < 30; ++i) {
+        now += 10u;
+        civ_bus_poll(&bus, now);
+    }
+
+    /* Radio MUST be unkeyed even though bus was busy & colliding when unkey fired */
+    TEST_ASSERT(!radio.state.tx_active);
+    TEST_ASSERT(!civ_bus_is_busy(&bus));
+}
+
 static void test_full_ic9100_command_coverage(void) {
     mock_ic9100_t radio;
     mock_ic9100_init(&radio, 0x7Cu);
@@ -323,6 +374,7 @@ int main(void) {
     RUN_TEST(test_frame_parser_and_wakeup_preamble);
     RUN_TEST(test_frame_parser_payload_boundary);
     RUN_TEST(test_bus_echo_stripping_and_collision_retry);
+    RUN_TEST(test_bus_urgent_unkey_while_busy_and_colliding);
     RUN_TEST(test_full_ic9100_command_coverage);
     TEST_SUMMARY();
 }

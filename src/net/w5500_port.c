@@ -66,6 +66,7 @@ static void wiz_spi_read_burst(uint8_t *buf, uint16_t len) {
                           buf, &spi_get_hw(W5500_SPI_PORT)->dr, len, false);
 
     dma_start_channel_mask((1u << g_active_net->spi_tx_dma) | (1u << g_active_net->spi_rx_dma));
+    dma_channel_wait_for_finish_blocking((uint)g_active_net->spi_tx_dma);
     dma_channel_wait_for_finish_blocking((uint)g_active_net->spi_rx_dma);
 }
 
@@ -93,6 +94,7 @@ static void wiz_spi_write_burst(uint8_t *buf, uint16_t len) {
                           &dummy_rx, &spi_get_hw(W5500_SPI_PORT)->dr, len, false);
 
     dma_start_channel_mask((1u << g_active_net->spi_tx_dma) | (1u << g_active_net->spi_rx_dma));
+    dma_channel_wait_for_finish_blocking((uint)g_active_net->spi_tx_dma);
     dma_channel_wait_for_finish_blocking((uint)g_active_net->spi_rx_dma);
 }
 
