@@ -401,7 +401,7 @@ void icom_lan_server_rx_udp(icom_lan_server_t *srv, icom_channel_id_t ch_id,
     }
 
     icom_hdr_t h;
-    if (!icom_hdr_decode(data, len, &h)) {
+    if (!icom_hdr_decode(data, len, &h) || h.len != len) {
         return;
     }
 
@@ -522,7 +522,7 @@ bool icom_lan_server_send_civ(icom_lan_server_t *srv, const uint8_t *raw_civ, si
     if (!c->active || !c->ready || !srv->civ_stream_open) {
         return false;
     }
-    if (ICOM_PKT_CIV_HDR_SIZE + len > ICOM_MAX_UDP_PACKET_SIZE) {
+    if (len > ICOM_MAX_UDP_PACKET_SIZE - ICOM_PKT_CIV_HDR_SIZE) {
         return false;
     }
 
@@ -560,7 +560,7 @@ bool icom_lan_server_send_rx_audio(icom_lan_server_t *srv, const int16_t *pcm16,
 
     size_t payload_len = 0;
     if (srv->rx_codec == ICOM_CODEC_ULAW_1CH) {
-        if (ICOM_PKT_AUDIO_HDR_SIZE + sample_count > sizeof(pkt)) {
+        if (sample_count > sizeof(pkt) - ICOM_PKT_AUDIO_HDR_SIZE) {
             return false;
         }
         for (size_t i = 0; i < sample_count; ++i) {
@@ -568,10 +568,10 @@ bool icom_lan_server_send_rx_audio(icom_lan_server_t *srv, const int16_t *pcm16,
         }
         payload_len = sample_count;
     } else {
-        payload_len = sample_count * 2u;
-        if (ICOM_PKT_AUDIO_HDR_SIZE + payload_len > sizeof(pkt)) {
+        if (sample_count > (sizeof(pkt) - ICOM_PKT_AUDIO_HDR_SIZE) / 2u) {
             return false;
         }
+        payload_len = sample_count * 2u;
         for (size_t i = 0; i < sample_count; ++i) {
             icom_wr_u16_le(&pkt[ICOM_PKT_AUDIO_HDR_SIZE + i * 2u], (uint16_t)pcm16[i]);
         }

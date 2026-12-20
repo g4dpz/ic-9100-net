@@ -102,6 +102,29 @@ static void test_frame_parser_and_wakeup_preamble(void) {
     TEST_ASSERT_EQ(rx.data[0], 0x01u);
 }
 
+static void test_frame_parser_payload_boundary(void) {
+    civ_parser_t p;
+    civ_frame_t rx;
+    civ_parser_init(&p);
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        TEST_ASSERT_EQ(civ_parser_feed(&p, CIV_PREAMBLE, &rx), CIV_PARSE_NEED_MORE);
+        TEST_ASSERT_EQ(civ_parser_feed(&p, CIV_PREAMBLE, &rx), CIV_PARSE_NEED_MORE);
+        TEST_ASSERT_EQ(civ_parser_feed(&p, 0x7C, &rx), CIV_PARSE_NEED_MORE);
+        TEST_ASSERT_EQ(civ_parser_feed(&p, 0xE0, &rx), CIV_PARSE_NEED_MORE);
+        TEST_ASSERT_EQ(civ_parser_feed(&p, 0x14, &rx), CIV_PARSE_NEED_MORE);
+        for (size_t i = 0; i < CIV_MAX_DATA_LEN; ++i) {
+            TEST_ASSERT_EQ(civ_parser_feed(&p, 0x55, &rx), CIV_PARSE_NEED_MORE);
+        }
+        if (attempt == 0) {
+            TEST_ASSERT_EQ(civ_parser_feed(&p, CIV_EOM, &rx), CIV_PARSE_FRAME_READY);
+            TEST_ASSERT_EQ(rx.data_len, CIV_MAX_DATA_LEN);
+            TEST_ASSERT_EQ(rx.data[CIV_MAX_DATA_LEN - 1u], 0x55);
+        } else {
+            TEST_ASSERT_EQ(civ_parser_feed(&p, 0x55, &rx), CIV_PARSE_ERROR);
+        }
+    }
+}
+
 typedef struct {
     ic9100_state_t state;
     civ_frame_t    last_rx;
@@ -298,6 +321,7 @@ int main(void) {
     RUN_TEST(test_bcd_frequency_roundtrip);
     RUN_TEST(test_bcd_levels_offsets_tones_dtcs);
     RUN_TEST(test_frame_parser_and_wakeup_preamble);
+    RUN_TEST(test_frame_parser_payload_boundary);
     RUN_TEST(test_bus_echo_stripping_and_collision_retry);
     RUN_TEST(test_full_ic9100_command_coverage);
     TEST_SUMMARY();
