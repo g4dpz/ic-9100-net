@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-tests:
+    name: Host Unit Tests (ASan + UBSan)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build gcc
+
+      - name: Configure host build with sanitizers
+        run: |
+          cmake -B build-host -G Ninja \
+            -DIC9100_HOST_BUILD=ON \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wpedantic" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build host tests and UDP simulator
+        run: cmake --build build-host
+
+      - name: Run CTest suite
+        run: ctest --test-dir build-host --output-on-failure -V
+
+  firmware-rp2040:
+    name: RP2040 Firmware (${{ matrix.codec }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        codec: [ GENERIC_I2S, WM8960 ]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install ARM GCC toolchain and build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake ninja-build build-essential python3 \
+            gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib
+
+      - name: Cache Raspberry Pi Pico SDK 2.1.1
+        id: cache-pico-sdk
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/pico-sdk
+          key: pico-sdk-2.1.1-tinyusb-v1
+
+      - name: Fetch Raspberry Pi Pico SDK 2.1.1 (if not cached)
+        if: steps.cache-pico-sdk.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch 2.1.1 https://github.com/raspberrypi/pico-sdk.git "${{ runner.temp }}/pico-sdk"
+          git -C "${{ runner.temp }}/pico-sdk" submodule update --init --depth 1 lib/tinyusb
+
+      - name: Configure RP2040 firmware (${{ matrix.codec }})
+        env:
+          PICO_SDK_PATH: ${{ runner.temp }}/pico-sdk
+        run: |
+          cmake -B build-pico -G Ninja \
+            -DIC9100_AUDIO_CODEC=${{ matrix.codec }}
+
+      - name: Build RP2040 firmware (${{ matrix.codec }})
+        run: cmake --build build-pico
+
+      - name: Report firmware Flash/RAM size
+        run: |
+          arm-none-eabi-size build-pico/ic9100_net.elf
+          ls -lh build-pico/ic9100_net.uf2
+
+      - name: Upload UF2 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ic9100_net-${{ matrix.codec }}-uf2
+          path: |
+            build-pico/ic9100_net.uf2
+            build-pico/ic9100_net.elf
+          retention-days: 14

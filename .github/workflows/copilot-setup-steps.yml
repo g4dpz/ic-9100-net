@@ -1,0 +1,53 @@
+name: Copilot Setup Steps
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/copilot-setup-steps.yml
+  pull_request:
+    paths:
+      - .github/workflows/copilot-setup-steps.yml
+
+jobs:
+  # Job name must remain 'copilot-setup-steps' for GitHub Copilot Coding Agent
+  copilot-setup-steps:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install native and ARM RP2040 build toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake ninja-build build-essential python3 \
+            gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib
+
+      - name: Cache Raspberry Pi Pico SDK 2.1.1
+        id: cache-pico-sdk
+        uses: actions/cache@v4
+        with:
+          path: /opt/pico-sdk
+          key: copilot-pico-sdk-2.1.1-tinyusb-v1
+
+      - name: Install Raspberry Pi Pico SDK 2.1.1
+        if: steps.cache-pico-sdk.outputs.cache-hit != 'true'
+        run: |
+          sudo mkdir -p /opt/pico-sdk
+          sudo chown "$(id -u):$(id -g)" /opt/pico-sdk
+          git clone --depth 1 --branch 2.1.1 https://github.com/raspberrypi/pico-sdk.git /opt/pico-sdk
+          git -C /opt/pico-sdk submodule update --init --depth 1 lib/tinyusb
+
+      - name: Export PICO_SDK_PATH for Copilot session
+        run: echo "PICO_SDK_PATH=/opt/pico-sdk" >> "$GITHUB_ENV"
+
+      - name: Verify host tests compile and pass
+        run: |
+          cmake -B build-host -G Ninja -DIC9100_HOST_BUILD=ON
+          cmake --build build-host
+          ctest --test-dir build-host --output-on-failure
