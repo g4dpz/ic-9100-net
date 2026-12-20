@@ -158,6 +158,22 @@ static void test_usb_cli_commands(void) {
     TEST_ASSERT_EQ(cfg.ip[0], 10);
     TEST_ASSERT_EQ(cfg.ip[3], 91);
 
+    app_config_t valid = cfg;
+    const char *invalid_sets[] = {
+        "set ip 10.0.0.1junk", "set ip 10.0.0.1.2",
+        "set ip 999999999999999999999.0.0.1",
+        "set civ_baud 0", "set civ_baud 19200junk",
+        "set civ_addr 100", "set dhcp -1", "set tot 4294968",
+        "set rx_gain 32768", "set tx_gain -32769"
+    };
+    for (size_t i = 0; i < sizeof(invalid_sets) / sizeof(invalid_sets[0]); ++i) {
+        cli_exec_line(&cli, invalid_sets[i]);
+        TEST_ASSERT_MEM_EQ(&cfg, &valid, sizeof(cfg));
+    }
+    cli_exec_line(&cli, "set rx_gain -128");
+    TEST_ASSERT_EQ(cfg.rx_gain_q8, -128);
+    TEST_ASSERT(app_config_validate(&cfg));
+
     cli_exec_line(&cli, "save");
     TEST_ASSERT(ctx.saved);
 
