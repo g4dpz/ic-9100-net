@@ -96,12 +96,17 @@ bool civ_bus_send_urgent(civ_bus_t *bus, const civ_frame_t *frame, uint8_t pream
     if (!bus || !frame || frame->data_len > CIV_MAX_DATA_LEN) {
         return false;
     }
+    uint8_t eff_pre = (preamble_count < 2u) ? 2u : preamble_count;
+    size_t encoded_len = (size_t)eff_pre + 4u + (size_t)frame->data_len;
+    if (encoded_len > sizeof(bus->tx_buf)) {
+        return false;
+    }
     if (!bus->tx_in_flight && !bus->backoff_active) {
         bus->urgent_pending = false;
-        return begin_frame_tx(bus, frame, preamble_count, now_ms);
+        return begin_frame_tx(bus, frame, eff_pre, now_ms);
     }
     bus->urgent_frame = *frame;
-    bus->urgent_preambles = preamble_count;
+    bus->urgent_preambles = eff_pre;
     bus->urgent_pending = true;
     return true;
 }

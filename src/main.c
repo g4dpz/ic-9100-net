@@ -46,7 +46,8 @@ static spsc_ring_t g_q_aud_net_to_tx;
 static atomic_bool     g_link_up_atomic = false;
 static atomic_bool     g_session_active_atomic = false;
 static atomic_bool     g_tx_requested_atomic = false;   /* Written only by Core 0 */
-static atomic_bool     g_force_unkey_atomic = false;    /* Core 0 -> Core 1 urgent unkey */
+static atomic_uint     g_force_unkey_req_seq = 0;       /* Core 0 -> Core 1 urgent unkey req */
+static atomic_uint     g_force_unkey_ack_seq = 0;       /* Core 1 -> Core 0 ack after CI-V TX */
 static atomic_bool     g_tx_actual_atomic = false;      /* Written only by Core 1 */
 static atomic_uint     g_wdg_trip_seq_atomic = 0;       /* Core 1 -> Core 0 unkey sync */
 static atomic_uint     g_hb_seq_atomic = 0;             /* Core 0 -> Core 1 monotonic heartbeat */
@@ -133,6 +134,8 @@ static void core1_entry(void) {
     memset(dac_buf, 0, sizeof(dac_buf));
 
     unsigned last_hb_seq = 0;
+    unsigned last_unkey_req_seq = 0;
+    unsigned pending_unkey_ack_target = 0;
     bool tx_latched_off = false;
 
     while (true) {
@@ -143,8 +146,10 @@ static void core1_entry(void) {
         bool sess = atomic_load_explicit(&g_session_active_atomic, memory_order_acquire);
         bool req_tx = atomic_load_explicit(&g_tx_requested_atomic, memory_order_acquire);
         unsigned hb_seq = atomic_load_explicit(&g_hb_seq_atomic, memory_order_acquire);
+        unsigned unkey_req_seq = atomic_load_explicit(&g_force_unkey_req_seq, memory_order_acquire);
 
-        if (!req_tx) {
+        unsigned ack_seq = atomic_load_explicit(&g_force_unkey_ack_seq, memory_order_relaxed);
+        if (!req_tx && unkey_req_seq == last_unkey_req_seq && pending_unkey_ack_target == ack_seq) {
             tx_latched_off = false;
         }
 
@@ -158,21 +163,18 @@ static void core1_entry(void) {
         }
 
         /* Handle urgent unkey requests from Core 0 (disconnect, CLI save/reboot, full queue) */
-        if (atomic_exchange_explicit(&g_force_unkey_atomic, false, memory_order_acq_rel)) {
+        if (unkey_req_seq != last_unkey_req_seq) {
+            last_unkey_req_seq = unkey_req_seq;
+            pending_unkey_ack_target = unkey_req_seq;
             tx_latched_off = true;
             core1_force_emergency_unkey(t_ms, false);
         } else if (req_tx && tx_latched_off) {
             /* Stay safely unkeyed after a trip until PTT request returns to RX */
-        } else if (req_tx != g_tx_wdg.tx_active) {
-            bool allowed = tx_watchdog_request_tx(&g_tx_wdg, req_tx, t_ms);
-            if (!allowed && req_tx) {
-                tx_latched_off = true;
-                core1_force_emergency_unkey(t_ms, true);
-            } else {
-                set_hw_ptt(g_tx_wdg.tx_active);
-                hdx_audio_set_tx(&g_hdx, g_tx_wdg.tx_active);
-                atomic_store_explicit(&g_tx_actual_atomic, g_tx_wdg.tx_active, memory_order_release);
-            }
+        } else if (!req_tx && g_tx_wdg.tx_active) {
+            (void)tx_watchdog_request_tx(&g_tx_wdg, false, t_ms);
+            set_hw_ptt(false);
+            hdx_audio_set_tx(&g_hdx, false);
+            atomic_store_explicit(&g_tx_actual_atomic, false, memory_order_release);
         }
 
         tx_unkey_reason_t trip = tx_watchdog_evaluate(&g_tx_wdg, t_ms);
@@ -197,10 +199,40 @@ static void core1_entry(void) {
 
         /* 4. Service single-wire CI-V bus (urgent unkey takes priority inside civ_bus_poll) */
         civ_bus_poll(&g_civ_bus, t_ms);
+
+        /* Publish unkey acknowledgement ONLY after HW PTT/DAC are off AND CI-V unkey finished */
+        if (pending_unkey_ack_target != atomic_load_explicit(&g_force_unkey_ack_seq, memory_order_relaxed) &&
+            !civ_bus_is_busy(&g_civ_bus)) {
+            atomic_store_explicit(&g_force_unkey_ack_seq, pending_unkey_ack_target, memory_order_release);
+        }
+
         if (!civ_bus_is_busy(&g_civ_bus)) {
             civ_tx_item_t tx_item;
             if (spsc_ring_pop(&g_q_civ_to_radio, &tx_item)) {
-                civ_bus_send_frame(&g_civ_bus, &tx_item.frame, tx_item.preambles, t_ms);
+                bool ptt_on = false;
+                if (ic9100_decode_ptt(&tx_item.frame, &ptt_on)) {
+                    if (ptt_on) {
+                        /* Authoritative TX gate: never forward CI-V PTT-ON if latched off or denied */
+                        if (tx_latched_off || !tx_watchdog_request_tx(&g_tx_wdg, true, t_ms)) {
+                            tx_latched_off = true;
+                            core1_force_emergency_unkey(t_ms, true);
+                        } else {
+                            set_hw_ptt(true);
+                            hdx_audio_set_tx(&g_hdx, true);
+                            atomic_store_explicit(&g_tx_actual_atomic, true, memory_order_release);
+                            civ_bus_send_frame(&g_civ_bus, &tx_item.frame, tx_item.preambles, t_ms);
+                        }
+                    } else {
+                        tx_latched_off = false;
+                        (void)tx_watchdog_request_tx(&g_tx_wdg, false, t_ms);
+                        set_hw_ptt(false);
+                        hdx_audio_set_tx(&g_hdx, false);
+                        atomic_store_explicit(&g_tx_actual_atomic, false, memory_order_release);
+                        (void)civ_bus_send_urgent(&g_civ_bus, &tx_item.frame, tx_item.preambles, t_ms);
+                    }
+                } else {
+                    civ_bus_send_frame(&g_civ_bus, &tx_item.frame, tx_item.preambles, t_ms);
+                }
             }
         }
     }
@@ -210,20 +242,22 @@ static void core1_entry(void) {
  * Core 0: Network Callbacks, CLI & Main Loop
  * ============================================================================ */
 
-static void core0_request_safe_unkey_and_wait(uint32_t max_wait_ms) {
+static bool core0_request_safe_unkey_and_wait(uint32_t max_wait_ms) {
     g_radio_state.tx_active = false;
     atomic_store_explicit(&g_tx_requested_atomic, false, memory_order_release);
-    atomic_store_explicit(&g_force_unkey_atomic, true, memory_order_release);
+    unsigned target_seq = atomic_fetch_add_explicit(&g_force_unkey_req_seq, 1u, memory_order_acq_rel) + 1u;
 
     uint32_t start = now_ms();
     while ((now_ms() - start) < max_wait_ms) {
-        bool pending = atomic_load_explicit(&g_force_unkey_atomic, memory_order_acquire);
+        watchdog_update();
+        unsigned ack = atomic_load_explicit(&g_force_unkey_ack_seq, memory_order_acquire);
         bool tx_now = atomic_load_explicit(&g_tx_actual_atomic, memory_order_acquire);
-        if (!pending && !tx_now) {
-            break;
+        if (ack == target_seq && !tx_now) {
+            return true;
         }
         sleep_ms(1);
     }
+    return false;
 }
 
 static bool core0_queue_civ_to_radio(const civ_frame_t *frame, uint8_t preambles) {
@@ -234,7 +268,7 @@ static bool core0_queue_civ_to_radio(const civ_frame_t *frame, uint8_t preambles
         if (ic9100_decode_ptt(frame, &tx_on) && !tx_on) {
             g_radio_state.tx_active = false;
             atomic_store_explicit(&g_tx_requested_atomic, false, memory_order_release);
-            atomic_store_explicit(&g_force_unkey_atomic, true, memory_order_release);
+            atomic_fetch_add_explicit(&g_force_unkey_req_seq, 1u, memory_order_release);
             return true;
         }
         return false;
@@ -280,7 +314,7 @@ static void core0_on_session_change(void *ctx, bool connected) {
     if (!connected) {
         g_radio_state.tx_active = false;
         atomic_store_explicit(&g_tx_requested_atomic, false, memory_order_release);
-        atomic_store_explicit(&g_force_unkey_atomic, true, memory_order_release);
+        atomic_fetch_add_explicit(&g_force_unkey_req_seq, 1u, memory_order_release);
     }
 }
 
@@ -297,8 +331,10 @@ static bool cli_send_civ(void *ctx, const civ_frame_t *frame, uint8_t preambles)
 
 static bool cli_save_cfg(void *ctx, const app_config_t *cfg) {
     (void)ctx;
-    /* Unkey cleanly via Core 1 (avoiding cross-core I2C races) before pausing Core 1 for flash */
-    core0_request_safe_unkey_and_wait(100u);
+    /* Wait for HW PTT/DAC shutdown AND completed CI-V unkey before pausing Core 1 for flash */
+    if (!core0_request_safe_unkey_and_wait(500u)) {
+        return false;
+    }
     multicore_lockout_start_blocking();
     gpio_put(RADIO_PIN_PTT_OUT, 0);
     bool ok = app_config_save(cfg);
@@ -308,7 +344,10 @@ static bool cli_save_cfg(void *ctx, const app_config_t *cfg) {
 
 static void cli_reboot(void *ctx) {
     (void)ctx;
-    core0_request_safe_unkey_and_wait(100u);
+    if (!core0_request_safe_unkey_and_wait(500u)) {
+        fputs("ERROR: timed out waiting for CI-V unkey; aborting reboot\r\n", stdout);
+        return;
+    }
     multicore_lockout_start_blocking();
     gpio_put(RADIO_PIN_PTT_OUT, 0);
     watchdog_reboot(0, 0, 50);

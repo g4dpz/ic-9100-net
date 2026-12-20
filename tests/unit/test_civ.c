@@ -244,6 +244,26 @@ static void test_bus_urgent_unkey_while_busy_and_colliding(void) {
     /* Radio MUST be unkeyed even though bus was busy & colliding when unkey fired */
     TEST_ASSERT(!radio.state.tx_active);
     TEST_ASSERT(!civ_bus_is_busy(&bus));
+
+    /* Oversized urgent frames (preambles + header + max payload > CIV_MAX_WIRE_LEN) must be
+     * rejected consistently both when idle and while busy. */
+    civ_frame_t oversized;
+    memset(&oversized, 0, sizeof(oversized));
+    oversized.to = 0x7Cu;
+    oversized.from = 0xE0u;
+    oversized.cmd = 0x1A;
+    oversized.data_len = CIV_MAX_DATA_LEN;
+    TEST_ASSERT(!civ_bus_send_urgent(&bus, &oversized, 40u, now));
+
+    radio.inject_next_collision = true;
+    TEST_ASSERT(civ_bus_send_frame(&bus, &read_s, 2u, now));
+    TEST_ASSERT(civ_bus_is_busy(&bus));
+    TEST_ASSERT(!civ_bus_send_urgent(&bus, &oversized, 40u, now));
+    for (int i = 0; i < 30; ++i) {
+        now += 10u;
+        civ_bus_poll(&bus, now);
+    }
+    TEST_ASSERT(!civ_bus_is_busy(&bus));
 }
 
 static void test_full_ic9100_command_coverage(void) {

@@ -119,10 +119,17 @@ bool i2s_rp2040_init(i2s_rp2040_t *i2s, uint32_t sample_rate_hz) {
 bool i2s_rp2040_poll_frame(i2s_rp2040_t *i2s,
                            int16_t adc_out[AUDIO_FRAME_SAMPLES],
                            const int16_t dac_in[AUDIO_FRAME_SAMPLES]) {
-    if (!i2s || !i2s->frame_ready) {
+    if (!i2s) {
         return false;
     }
-    __dmb();
+
+    /* Mask DMA_IRQ_0 across snapshot, flag clear, and 320-sample copy (~15 us)
+     * so ISR re-arming cannot switch DMA onto ready_buf mid-copy or erase a completion. */
+    irq_set_enabled(DMA_IRQ_0, false);
+    if (!i2s->frame_ready) {
+        irq_set_enabled(DMA_IRQ_0, true);
+        return false;
+    }
     uint8_t ready_buf = i2s->finished_buf;
     i2s->frame_ready = false;
 
@@ -136,5 +143,6 @@ bool i2s_rp2040_poll_frame(i2s_rp2040_t *i2s,
         /* Duplicate mono TX audio to both Left and Right DAC channels */
         tx_words[i] = ((uint32_t)s << 16) | (uint32_t)s;
     }
+    irq_set_enabled(DMA_IRQ_0, true);
     return true;
 }
