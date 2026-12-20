@@ -193,7 +193,19 @@ static void cmd_set(cli_state_t *cli, char *key, char *val) {
     if (ok) {
         app_config_update_crc(cfg);
         if (app_config_validate(cfg)) {
-            *cli->env.cfg = candidate;
+            app_config_t *live = cli->env.cfg;
+            if (strcmp(key, "dhcp") == 0) live->use_dhcp = cfg->use_dhcp;
+            else if (strcmp(key, "ip") == 0) memcpy(live->ip, cfg->ip, sizeof(live->ip));
+            else if (strcmp(key, "mask") == 0) memcpy(live->netmask, cfg->netmask, sizeof(live->netmask));
+            else if (strcmp(key, "gw") == 0) memcpy(live->gateway, cfg->gateway, sizeof(live->gateway));
+            else if (strcmp(key, "user") == 0) memcpy(live->username, cfg->username, sizeof(live->username));
+            else if (strcmp(key, "pass") == 0) memcpy(live->password, cfg->password, sizeof(live->password));
+            else if (strcmp(key, "civ_addr") == 0) live->civ_radio_addr = cfg->civ_radio_addr;
+            else if (strcmp(key, "civ_baud") == 0) live->civ_baud = cfg->civ_baud;
+            else if (strcmp(key, "tot") == 0) live->tx_tot_ms = cfg->tx_tot_ms;
+            else if (strcmp(key, "rx_gain") == 0) live->rx_gain_q8 = cfg->rx_gain_q8;
+            else if (strcmp(key, "tx_gain") == 0) live->tx_gain_q8 = cfg->tx_gain_q8;
+            live->crc32 = cfg->crc32;
             cli_printf(cli, "OK (run 'save' to persist to flash)\r\n");
         } else {
             cli_printf(cli, "ERROR: value out of valid range\r\n");
