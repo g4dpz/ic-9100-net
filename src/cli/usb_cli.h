@@ -23,6 +23,8 @@ typedef struct {
     const icom_lan_server_t *lan_srv;
     const uint8_t           *active_ip;
     const bool              *link_up;
+    uint8_t                  active_civ_addr;   /* 0 -> use cfg->civ_radio_addr */
+    uint8_t                  active_ctrl_addr;  /* 0 -> use cfg->civ_ctrl_addr */
 
     cli_print_fn             print_fn;
     cli_send_civ_fn          send_civ_fn;

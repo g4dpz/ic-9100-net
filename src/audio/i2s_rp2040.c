@@ -9,6 +9,7 @@
 #include "hardware/irq.h"
 #include "hardware/pio.h"
 #include "hardware/pwm.h"
+#include "hardware/sync.h"
 
 #include <string.h>
 
@@ -37,13 +38,19 @@ static void __isr i2s_dma_irq_handler(void) {
     uint32_t mask = 1u << (uint)g_i2s->dma_rx_ch;
     if (dma_hw->ints0 & mask) {
         dma_hw->ints0 = mask;
+        if (g_i2s->frame_ready) {
+            g_i2s->dma_overruns++;
+        }
         uint8_t finished = g_i2s->active_buf;
         uint8_t next = finished ^ 1u;
         g_i2s->active_buf = next;
+        g_i2s->finished_buf = finished;
 
-        /* Re-arm ping-pong DMA immediately for zero-gap streaming */
-        dma_channel_set_read_addr((uint)g_i2s->dma_tx_ch, g_i2s->tx_buf[next], true);
-        dma_channel_set_write_addr((uint)g_i2s->dma_rx_ch, g_i2s->rx_buf[next], true);
+        /* Re-arm ping-pong TX & RX DMA simultaneously for zero-gap streaming */
+        dma_channel_set_read_addr((uint)g_i2s->dma_tx_ch, g_i2s->tx_buf[next], false);
+        dma_channel_set_write_addr((uint)g_i2s->dma_rx_ch, g_i2s->rx_buf[next], false);
+        dma_start_channel_mask((1u << (uint)g_i2s->dma_tx_ch) | (1u << (uint)g_i2s->dma_rx_ch));
+        __dmb();
         g_i2s->frame_ready = true;
     }
 }
@@ -115,12 +122,20 @@ bool i2s_rp2040_init(i2s_rp2040_t *i2s, uint32_t sample_rate_hz) {
 bool i2s_rp2040_poll_frame(i2s_rp2040_t *i2s,
                            int16_t adc_out[AUDIO_FRAME_SAMPLES],
                            const int16_t dac_in[AUDIO_FRAME_SAMPLES]) {
-    if (!i2s || !i2s->frame_ready) {
+    if (!i2s) {
         return false;
     }
+
+    /* Mask DMA_IRQ_0 across snapshot, flag clear, and 320-sample copy (~15 us)
+     * so ISR re-arming cannot switch DMA onto ready_buf mid-copy or erase a completion. */
+    irq_set_enabled(DMA_IRQ_0, false);
+    if (!i2s->frame_ready) {
+        irq_set_enabled(DMA_IRQ_0, true);
+        return false;
+    }
+    uint8_t ready_buf = i2s->finished_buf;
     i2s->frame_ready = false;
 
-    uint8_t ready_buf = i2s->active_buf ^ 1u;
     const uint32_t *rx_words = i2s->rx_buf[ready_buf];
     uint32_t *tx_words = i2s->tx_buf[ready_buf];
 
@@ -131,5 +146,6 @@ bool i2s_rp2040_poll_frame(i2s_rp2040_t *i2s,
         /* Duplicate mono TX audio to both Left and Right DAC channels */
         tx_words[i] = ((uint32_t)s << 16) | (uint32_t)s;
     }
+    irq_set_enabled(DMA_IRQ_0, true);
     return true;
 }

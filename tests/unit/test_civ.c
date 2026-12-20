@@ -102,6 +102,29 @@ static void test_frame_parser_and_wakeup_preamble(void) {
     TEST_ASSERT_EQ(rx.data[0], 0x01u);
 }
 
+static void test_frame_parser_payload_boundary(void) {
+    civ_parser_t p;
+    civ_frame_t rx;
+    civ_parser_init(&p);
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        TEST_ASSERT_EQ(civ_parser_feed(&p, CIV_PREAMBLE, &rx), CIV_PARSE_NEED_MORE);
+        TEST_ASSERT_EQ(civ_parser_feed(&p, CIV_PREAMBLE, &rx), CIV_PARSE_NEED_MORE);
+        TEST_ASSERT_EQ(civ_parser_feed(&p, 0x7C, &rx), CIV_PARSE_NEED_MORE);
+        TEST_ASSERT_EQ(civ_parser_feed(&p, 0xE0, &rx), CIV_PARSE_NEED_MORE);
+        TEST_ASSERT_EQ(civ_parser_feed(&p, 0x14, &rx), CIV_PARSE_NEED_MORE);
+        for (size_t i = 0; i < CIV_MAX_DATA_LEN; ++i) {
+            TEST_ASSERT_EQ(civ_parser_feed(&p, 0x55, &rx), CIV_PARSE_NEED_MORE);
+        }
+        if (attempt == 0) {
+            TEST_ASSERT_EQ(civ_parser_feed(&p, CIV_EOM, &rx), CIV_PARSE_FRAME_READY);
+            TEST_ASSERT_EQ(rx.data_len, CIV_MAX_DATA_LEN);
+            TEST_ASSERT_EQ(rx.data[CIV_MAX_DATA_LEN - 1u], 0x55);
+        } else {
+            TEST_ASSERT_EQ(civ_parser_feed(&p, 0x55, &rx), CIV_PARSE_ERROR);
+        }
+    }
+}
+
 typedef struct {
     ic9100_state_t state;
     civ_frame_t    last_rx;
@@ -170,6 +193,90 @@ static void test_bus_echo_stripping_and_collision_retry(void) {
     TEST_ASSERT_EQ(bus.stats.retries, 1u);
     TEST_ASSERT(civ_frame_is_ok(&rx_ctx.last_rx));
     TEST_ASSERT_EQ(radio.state.band[0].freq_hz, 7074000ULL);
+}
+
+static void test_bus_urgent_unkey_while_busy_and_colliding(void) {
+    mock_ic9100_t radio;
+    mock_ic9100_init(&radio, 0x7Cu);
+
+    bus_test_ctx_t rx_ctx;
+    memset(&rx_ctx, 0, sizeof(rx_ctx));
+    ic9100_state_init(&rx_ctx.state, 0x7Cu, 0xE0u);
+
+    civ_bus_t bus;
+    civ_bus_config_t cfg = {
+        .write_fn = mock_ic9100_phy_write,
+        .read_fn = mock_ic9100_phy_read,
+        .phy_ctx = &radio,
+        .rx_cb = on_civ_rx,
+        .rx_ctx = &rx_ctx,
+        .single_wire_echo = true
+    };
+    civ_bus_init(&bus, &cfg);
+
+    uint32_t now = 500u;
+
+    /* Put mock radio into TX first */
+    civ_frame_t ptt_on;
+    ic9100_build_set_ptt(&ptt_on, 0x7Cu, 0xE0u, true);
+    send_and_pump(&bus, &ptt_on, &now);
+    TEST_ASSERT(radio.state.tx_active);
+
+    /* Start a normal command that collides (leaving bus busy in backoff) */
+    radio.inject_next_collision = true;
+    civ_frame_t read_s;
+    ic9100_build_read_meter(&read_s, 0x7Cu, 0xE0u, IC9100_MTR_S_METER);
+    TEST_ASSERT(civ_bus_send_frame(&bus, &read_s, 2u, now));
+    TEST_ASSERT(civ_bus_is_busy(&bus));
+
+    /* Queue an urgent emergency PTT unkey while bus is busy (and normal send would fail) */
+    civ_frame_t unkey;
+    ic9100_build_set_ptt(&unkey, 0x7Cu, 0xE0u, false);
+    TEST_ASSERT(!civ_bus_send_frame(&bus, &unkey, 2u, now));
+    TEST_ASSERT(civ_bus_send_urgent(&bus, &unkey, 2u, now));
+    TEST_ASSERT_EQ(civ_bus_urgent_status(&bus), CIV_URGENT_PENDING);
+
+    /* Pump bus through collision backoff + normal completion + urgent dispatch */
+    for (int i = 0; i < 30; ++i) {
+        now += 10u;
+        civ_bus_poll(&bus, now);
+    }
+
+    /* Radio MUST be unkeyed even though bus was busy & colliding when unkey fired */
+    TEST_ASSERT(!radio.state.tx_active);
+    TEST_ASSERT(!civ_bus_is_busy(&bus));
+    TEST_ASSERT_EQ(civ_bus_urgent_status(&bus), CIV_URGENT_SUCCEEDED);
+
+    /* Verify urgent failure status when all retries fail (e.g. shorted/disconnected bus) */
+    radio.echo_enabled = false;
+    TEST_ASSERT(civ_bus_send_urgent(&bus, &unkey, 2u, now));
+    TEST_ASSERT_EQ(civ_bus_urgent_status(&bus), CIV_URGENT_PENDING);
+    for (int i = 0; i < 60; ++i) {
+        now += 20u;
+        civ_bus_poll(&bus, now);
+    }
+    TEST_ASSERT_EQ(civ_bus_urgent_status(&bus), CIV_URGENT_FAILED);
+    radio.echo_enabled = true;
+
+    /* Oversized urgent frames (preambles + header + max payload > CIV_MAX_WIRE_LEN) must be
+     * rejected consistently both when idle and while busy. */
+    civ_frame_t oversized;
+    memset(&oversized, 0, sizeof(oversized));
+    oversized.to = 0x7Cu;
+    oversized.from = 0xE0u;
+    oversized.cmd = 0x1A;
+    oversized.data_len = CIV_MAX_DATA_LEN;
+    TEST_ASSERT(!civ_bus_send_urgent(&bus, &oversized, 40u, now));
+
+    radio.inject_next_collision = true;
+    TEST_ASSERT(civ_bus_send_frame(&bus, &read_s, 2u, now));
+    TEST_ASSERT(civ_bus_is_busy(&bus));
+    TEST_ASSERT(!civ_bus_send_urgent(&bus, &oversized, 40u, now));
+    for (int i = 0; i < 30; ++i) {
+        now += 10u;
+        civ_bus_poll(&bus, now);
+    }
+    TEST_ASSERT(!civ_bus_is_busy(&bus));
 }
 
 static void test_full_ic9100_command_coverage(void) {
@@ -298,7 +405,9 @@ int main(void) {
     RUN_TEST(test_bcd_frequency_roundtrip);
     RUN_TEST(test_bcd_levels_offsets_tones_dtcs);
     RUN_TEST(test_frame_parser_and_wakeup_preamble);
+    RUN_TEST(test_frame_parser_payload_boundary);
     RUN_TEST(test_bus_echo_stripping_and_collision_retry);
+    RUN_TEST(test_bus_urgent_unkey_while_busy_and_colliding);
     RUN_TEST(test_full_ic9100_command_coverage);
     TEST_SUMMARY();
 }

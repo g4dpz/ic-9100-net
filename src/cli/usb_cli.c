@@ -1,6 +1,7 @@
 #include "cli/usb_cli.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,17 +20,41 @@ static void cli_printf(cli_state_t *cli, const char *fmt, ...) {
 }
 
 static bool parse_ipv4(const char *s, uint8_t out[4]) {
-    unsigned a = 0, b = 0, c = 0, d = 0;
-    if (!s || sscanf(s, "%u.%u.%u.%u", &a, &b, &c, &d) != 4) {
+    uint8_t parsed[4];
+    if (!s) return false;
+    for (size_t i = 0; i < 4u; ++i) {
+        unsigned value = 0;
+        if (*s < '0' || *s > '9') return false;
+        do {
+            value = value * 10u + (unsigned)(*s++ - '0');
+            if (value > 255u) return false;
+        } while (*s >= '0' && *s <= '9');
+        parsed[i] = (uint8_t)value;
+        if (i < 3u && *s++ != '.') return false;
+    }
+    if (*s != '\0') return false;
+    memcpy(out, parsed, sizeof(parsed));
+    return true;
+}
+
+static bool parse_unsigned(const char *s, int base, unsigned long max, unsigned long *out) {
+    char *end;
+    if (!s || !*s || *s == '-') return false;
+    errno = 0;
+    unsigned long value = strtoul(s, &end, base);
+    if (errno == ERANGE || end == s || *end != '\0' || value > max) return false;
+    *out = value;
+    return true;
+}
+
+static bool parse_gain(const char *s, int16_t *out) {
+    char *end;
+    errno = 0;
+    long value = strtol(s, &end, 10);
+    if (errno == ERANGE || end == s || *end != '\0' || value < INT16_MIN || value > INT16_MAX) {
         return false;
     }
-    if (a > 255u || b > 255u || c > 255u || d > 255u) {
-        return false;
-    }
-    out[0] = (uint8_t)a;
-    out[1] = (uint8_t)b;
-    out[2] = (uint8_t)c;
-    out[3] = (uint8_t)d;
+    *out = (int16_t)value;
     return true;
 }
 
@@ -123,15 +148,18 @@ static void cmd_config(cli_state_t *cli) {
 }
 
 static void cmd_set(cli_state_t *cli, char *key, char *val) {
-    app_config_t *cfg = cli->env.cfg;
+    app_config_t candidate = *cli->env.cfg;
+    app_config_t *cfg = &candidate;
     if (!key || !val) {
         cli_printf(cli, "Usage: set <key> <value>\r\n");
         return;
     }
 
     bool ok = true;
+    unsigned long number = 0;
     if (strcmp(key, "dhcp") == 0) {
-        cfg->use_dhcp = (uint8_t)(atoi(val) ? 1 : 0);
+        ok = parse_unsigned(val, 10, 1, &number);
+        if (ok) cfg->use_dhcp = (uint8_t)number;
     } else if (strcmp(key, "ip") == 0) {
         ok = parse_ipv4(val, cfg->ip);
     } else if (strcmp(key, "mask") == 0) {
@@ -145,15 +173,18 @@ static void cmd_set(cli_state_t *cli, char *key, char *val) {
         memset(cfg->password, 0, sizeof(cfg->password));
         strncpy(cfg->password, val, APP_CONFIG_STR_MAX - 1);
     } else if (strcmp(key, "civ_addr") == 0) {
-        cfg->civ_radio_addr = (uint8_t)strtoul(val, NULL, 16);
+        ok = parse_unsigned(val, 16, UINT8_MAX, &number);
+        if (ok) cfg->civ_radio_addr = (uint8_t)number;
     } else if (strcmp(key, "civ_baud") == 0) {
-        cfg->civ_baud = (uint32_t)strtoul(val, NULL, 10);
+        ok = parse_unsigned(val, 10, UINT32_MAX, &number);
+        if (ok) cfg->civ_baud = (uint32_t)number;
     } else if (strcmp(key, "tot") == 0) {
-        cfg->tx_tot_ms = (uint32_t)strtoul(val, NULL, 10) * 1000u;
+        ok = parse_unsigned(val, 10, UINT32_MAX / 1000u, &number);
+        if (ok) cfg->tx_tot_ms = (uint32_t)number * 1000u;
     } else if (strcmp(key, "rx_gain") == 0) {
-        cfg->rx_gain_q8 = (int16_t)atoi(val);
+        ok = parse_gain(val, &cfg->rx_gain_q8);
     } else if (strcmp(key, "tx_gain") == 0) {
-        cfg->tx_gain_q8 = (int16_t)atoi(val);
+        ok = parse_gain(val, &cfg->tx_gain_q8);
     } else {
         cli_printf(cli, "Unknown config key '%s'\r\n", key);
         return;
@@ -162,6 +193,19 @@ static void cmd_set(cli_state_t *cli, char *key, char *val) {
     if (ok) {
         app_config_update_crc(cfg);
         if (app_config_validate(cfg)) {
+            app_config_t *live = cli->env.cfg;
+            if (strcmp(key, "dhcp") == 0) live->use_dhcp = cfg->use_dhcp;
+            else if (strcmp(key, "ip") == 0) memcpy(live->ip, cfg->ip, sizeof(live->ip));
+            else if (strcmp(key, "mask") == 0) memcpy(live->netmask, cfg->netmask, sizeof(live->netmask));
+            else if (strcmp(key, "gw") == 0) memcpy(live->gateway, cfg->gateway, sizeof(live->gateway));
+            else if (strcmp(key, "user") == 0) memcpy(live->username, cfg->username, sizeof(live->username));
+            else if (strcmp(key, "pass") == 0) memcpy(live->password, cfg->password, sizeof(live->password));
+            else if (strcmp(key, "civ_addr") == 0) live->civ_radio_addr = cfg->civ_radio_addr;
+            else if (strcmp(key, "civ_baud") == 0) live->civ_baud = cfg->civ_baud;
+            else if (strcmp(key, "tot") == 0) live->tx_tot_ms = cfg->tx_tot_ms;
+            else if (strcmp(key, "rx_gain") == 0) live->rx_gain_q8 = cfg->rx_gain_q8;
+            else if (strcmp(key, "tx_gain") == 0) live->tx_gain_q8 = cfg->tx_gain_q8;
+            live->crc32 = cfg->crc32;
             cli_printf(cli, "OK (run 'save' to persist to flash)\r\n");
         } else {
             cli_printf(cli, "ERROR: value out of valid range\r\n");
@@ -176,8 +220,8 @@ static void cmd_civ(cli_state_t *cli, char *sub, char *arg) {
         cli_printf(cli, "Usage: civ <freq <hz>|mode <usb|lsb|cw|fm|am>|ptt <0|1>|power <0|1>|meter|raw <hex>>\r\n");
         return;
     }
-    uint8_t to = cli->env.cfg->civ_radio_addr;
-    uint8_t from = cli->env.cfg->civ_ctrl_addr;
+    uint8_t to = cli->env.active_civ_addr ? cli->env.active_civ_addr : cli->env.cfg->civ_radio_addr;
+    uint8_t from = cli->env.active_ctrl_addr ? cli->env.active_ctrl_addr : cli->env.cfg->civ_ctrl_addr;
     civ_frame_t f;
     uint8_t pre = 2u;
 

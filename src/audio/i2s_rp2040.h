@@ -13,8 +13,10 @@ typedef struct {
     int      dma_rx_ch;
     uint32_t tx_buf[2][AUDIO_FRAME_SAMPLES];
     uint32_t rx_buf[2][AUDIO_FRAME_SAMPLES];
-    volatile uint8_t active_buf;
-    volatile bool    frame_ready;
+    volatile uint8_t  active_buf;
+    volatile uint8_t  finished_buf;
+    volatile bool     frame_ready;
+    volatile uint32_t dma_overruns;
 } i2s_rp2040_t;
 
 bool i2s_rp2040_init(i2s_rp2040_t *i2s, uint32_t sample_rate_hz);

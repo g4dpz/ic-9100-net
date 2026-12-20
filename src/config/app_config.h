@@ -51,6 +51,8 @@ typedef struct {
     uint32_t crc32;
 } app_config_t;
 
+_Static_assert(sizeof(app_config_t) <= 256u, "app_config_t must fit within one 256-byte RP2040 flash page");
+
 void app_config_set_defaults(app_config_t *cfg);
 void app_config_update_crc(app_config_t *cfg);
 bool app_config_validate(const app_config_t *cfg);

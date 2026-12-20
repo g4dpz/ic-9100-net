@@ -72,7 +72,7 @@ civ_parse_result_t civ_parser_feed(civ_parser_t *p, uint8_t byte, civ_frame_t *o
             civ_parser_reset(p);
             return CIV_PARSE_FRAME_READY;
         }
-        if (p->len >= sizeof(p->buf)) {
+        if (p->len >= 3u + CIV_MAX_DATA_LEN) {
             civ_parser_reset(p);
             return CIV_PARSE_ERROR;
         }

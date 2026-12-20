@@ -214,7 +214,7 @@ int main(void) {
             hdx_audio_set_tx(&sim.hdx, false);
             civ_frame_t unkey;
             ic9100_build_set_ptt(&unkey, sim.cfg.civ_radio_addr, sim.cfg.civ_ctrl_addr, false);
-            civ_bus_send_frame(&sim.civ_bus, &unkey, 2u, now);
+            civ_bus_send_urgent(&sim.civ_bus, &unkey, 2u, now);
         }
 
         /* Emit a 700 Hz synthetic RX test tone every 20 ms when in RX mode */

@@ -119,6 +119,15 @@ static void test_full_wfview_handshake_civ_and_audio(void) {
     uint8_t pkt[ICOM_MAX_UDP_PACKET_SIZE];
     memset(pkt, 0, sizeof(pkt));
     icom_hdr_t h = { .len = 16, .type = ICOM_TYPE_ARE_YOU_THERE, .seq = 0, .sentid = client_id, .rcvdid = 0 };
+    h.len = 15;
+    icom_hdr_encode(pkt, &h);
+    icom_lan_server_rx_udp(&srv, ICOM_CH_CONTROL, &client, pkt, 16, now);
+    TEST_ASSERT(!srv.ch[ICOM_CH_CONTROL].active);
+    h.len = 17;
+    icom_hdr_encode(pkt, &h);
+    icom_lan_server_rx_udp(&srv, ICOM_CH_CONTROL, &client, pkt, 16, now);
+    TEST_ASSERT(!srv.ch[ICOM_CH_CONTROL].active);
+    h.len = 16;
     icom_hdr_encode(pkt, &h);
     icom_lan_server_rx_udp(&srv, ICOM_CH_CONTROL, &client, pkt, 16, now);
 
@@ -214,6 +223,8 @@ static void test_full_wfview_handshake_civ_and_audio(void) {
     pkt[21] = ICOM_CIV_MAGIC_OPEN;
     icom_lan_server_rx_udp(&srv, ICOM_CH_CIV, &civ_ep, pkt, ICOM_PKT_OPENCLOSE_SIZE, now + 70);
     TEST_ASSERT(srv.civ_stream_open);
+    uint8_t dummy_civ = 0;
+    TEST_ASSERT(!icom_lan_server_send_civ(&srv, &dummy_civ, SIZE_MAX));
 
     civ_frame_t set_f;
     TEST_ASSERT(ic9100_build_set_freq(&set_f, 0x7Cu, 0xE0u, 14074000ULL));
@@ -253,6 +264,10 @@ static void test_full_wfview_handshake_civ_and_audio(void) {
 
     int16_t rx_pcm[320];
     for (int i = 0; i < 320; ++i) rx_pcm[i] = (int16_t)(i * 10 - 1600);
+    TEST_ASSERT(!icom_lan_server_send_rx_audio(&srv, rx_pcm, SIZE_MAX / 2u + 1u));
+    srv.rx_codec = ICOM_CODEC_ULAW_1CH;
+    TEST_ASSERT(!icom_lan_server_send_rx_audio(&srv, rx_pcm, SIZE_MAX));
+    srv.rx_codec = ICOM_CODEC_PCM16_1CH;
     TEST_ASSERT(icom_lan_server_send_rx_audio(&srv, rx_pcm, 320));
     TEST_ASSERT_EQ(env.last_udp_len[ICOM_CH_AUDIO], ICOM_PKT_AUDIO_HDR_SIZE + 640u);
 
