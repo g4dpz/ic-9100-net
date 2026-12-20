@@ -65,8 +65,14 @@ static civ_bus_t           g_civ_bus;
 static i2s_rp2040_t        g_i2s;
 static half_duplex_audio_t g_hdx;
 static tx_watchdog_t       g_tx_wdg;
+static uint8_t             g_c1_radio_addr = CIV_DEFAULT_RADIO_ADDR;
+static uint8_t             g_c1_ctrl_addr = CIV_CONTROLLER_ADDR;
 static bool                g_c1_obs_ptt_valid = false;
 static bool                g_c1_obs_ptt_on = false;
+static bool                g_c1_unkey_retry_active = false;
+static bool                g_c1_unkey_confirm_needed = false;
+static bool                g_c1_unkey_radio_confirmed = false;
+static uint32_t            g_c1_unkey_last_sent_ms = 0;
 
 static uint32_t now_ms(void) {
     return to_ms_since_boot(get_absolute_time());
@@ -91,23 +97,41 @@ static void core1_on_civ_from_radio(void *ctx, const civ_frame_t *frame) {
     if (ic9100_decode_ptt(frame, &ptt_on)) {
         g_c1_obs_ptt_valid = true;
         g_c1_obs_ptt_on = ptt_on;
+        if (!ptt_on && frame->from == g_c1_radio_addr) {
+            g_c1_unkey_radio_confirmed = true;
+        }
+    } else if (civ_frame_is_ok(frame) && frame->from == g_c1_radio_addr &&
+               g_c1_unkey_retry_active &&
+               civ_bus_urgent_status(&g_civ_bus) == CIV_URGENT_SUCCEEDED) {
+        g_c1_unkey_radio_confirmed = true;
     }
     spsc_ring_push(&g_q_civ_from_radio, frame);
 }
 
-static void core1_force_emergency_unkey(uint32_t t_ms, bool notify_trip) {
+static void core1_force_emergency_unkey(uint32_t t_ms, bool notify_trip, bool require_radio_confirm) {
+    bool was_tx = g_tx_wdg.tx_active;
+
     /* Immediately drop hardware PTT and mute TX audio */
     g_tx_wdg.tx_active = false;
     set_hw_ptt(false);
     hdx_audio_set_tx(&g_hdx, false);
     atomic_store_explicit(&g_tx_actual_atomic, false, memory_order_release);
 
-    /* Discard any stale queued CI-V commands (prevents a queued 1C 00 01 from re-keying) */
-    spsc_ring_reset(&g_q_civ_to_radio);
+    /* Consumer-only drain of queued CI-V commands (prevents a queued 1C 00 01 from re-keying) */
+    civ_tx_item_t discard;
+    while (spsc_ring_pop(&g_q_civ_to_radio, &discard)) {
+    }
 
-    /* Latch priority CI-V unkey (1C 00 00) so it is never dropped even if bus is busy */
+    /* Latch priority CI-V unkey (1C 00 00) to the Core-1-latched radio address */
+    g_c1_unkey_retry_active = true;
+    g_c1_unkey_radio_confirmed = false;
+    g_c1_unkey_last_sent_ms = t_ms;
+    if (was_tx || require_radio_confirm) {
+        g_c1_unkey_confirm_needed = true;
+    }
+
     civ_frame_t unkey;
-    ic9100_build_set_ptt(&unkey, g_cfg.civ_radio_addr, g_cfg.civ_ctrl_addr, false);
+    ic9100_build_set_ptt(&unkey, g_c1_radio_addr, g_c1_ctrl_addr, false);
     (void)civ_bus_send_urgent(&g_civ_bus, &unkey, 2u, t_ms);
 
     if (notify_trip) {
@@ -118,6 +142,10 @@ static void core1_force_emergency_unkey(uint32_t t_ms, bool notify_trip) {
 static void core1_entry(void) {
     /* Allow Core 0 to pause Core 1 safely during flash config saves */
     multicore_lockout_victim_init();
+
+    /* Latch radio addresses on Core 1 so CLI edits to g_cfg cannot misdirect emergency unkey */
+    g_c1_radio_addr = g_cfg.civ_radio_addr;
+    g_c1_ctrl_addr = g_cfg.civ_ctrl_addr;
 
     civ_uart_rp2040_init(&g_civ_uart, g_cfg.civ_baud);
     civ_bus_config_t bus_cfg = {
@@ -143,7 +171,6 @@ static void core1_entry(void) {
     unsigned last_unkey_req_seq = 0;
     unsigned pending_unkey_ack_target = 0;
     bool tx_latched_off = false;
-    bool prev_sess = false;
 
     while (true) {
         uint32_t t_ms = now_ms();
@@ -154,13 +181,6 @@ static void core1_entry(void) {
         unsigned hb_seq = atomic_load_explicit(&g_hb_seq_atomic, memory_order_acquire);
         unsigned unkey_req_seq = atomic_load_explicit(&g_force_unkey_req_seq, memory_order_acquire);
         unsigned ack_seq = atomic_load_explicit(&g_force_unkey_ack_seq, memory_order_relaxed);
-
-        /* Clear latch cleanly when a fresh client session connects and no unkey is pending */
-        if (sess && !prev_sess && unkey_req_seq == last_unkey_req_seq &&
-            pending_unkey_ack_target == ack_seq) {
-            tx_latched_off = false;
-        }
-        prev_sess = sess;
 
         tx_watchdog_set_link(&g_tx_wdg, link);
         if (sess != g_tx_wdg.session_active) {
@@ -173,40 +193,17 @@ static void core1_entry(void) {
 
         /* Handle urgent unkey requests from Core 0 (disconnect, CLI save/reboot, full queue) */
         if (unkey_req_seq != last_unkey_req_seq) {
+            bool was_tx_or_latched = g_tx_wdg.tx_active || tx_latched_off;
             last_unkey_req_seq = unkey_req_seq;
             pending_unkey_ack_target = unkey_req_seq;
             tx_latched_off = true;
-            core1_force_emergency_unkey(t_ms, false);
-        }
-
-        /* Handle radio-originated / observed PTT status frames directly on Core 1 */
-        if (g_c1_obs_ptt_valid) {
-            bool obs_on = g_c1_obs_ptt_on;
-            g_c1_obs_ptt_valid = false;
-            if (obs_on) {
-                if (tx_latched_off || !tx_watchdog_request_tx(&g_tx_wdg, true, t_ms)) {
-                    tx_latched_off = true;
-                    core1_force_emergency_unkey(t_ms, true);
-                } else {
-                    set_hw_ptt(true);
-                    hdx_audio_set_tx(&g_hdx, true);
-                    atomic_store_explicit(&g_tx_actual_atomic, true, memory_order_release);
-                }
-            } else {
-                if (pending_unkey_ack_target == ack_seq && unkey_req_seq == last_unkey_req_seq) {
-                    tx_latched_off = false;
-                }
-                (void)tx_watchdog_request_tx(&g_tx_wdg, false, t_ms);
-                set_hw_ptt(false);
-                hdx_audio_set_tx(&g_hdx, false);
-                atomic_store_explicit(&g_tx_actual_atomic, false, memory_order_release);
-            }
+            core1_force_emergency_unkey(t_ms, false, was_tx_or_latched);
         }
 
         tx_unkey_reason_t trip = tx_watchdog_evaluate(&g_tx_wdg, t_ms);
         if (trip != TX_UNKEY_NONE) {
             tx_latched_off = true;
-            core1_force_emergency_unkey(t_ms, true);
+            core1_force_emergency_unkey(t_ms, true, true);
         }
 
         /* 2. Drain network TX audio frames into jitter buffer */
@@ -223,24 +220,64 @@ static void core1_entry(void) {
             }
         }
 
-        /* 4. Service single-wire CI-V bus (urgent unkey takes priority inside civ_bus_poll) */
+        /* 4. Service single-wire CI-V bus (receives radio replies & dispatches urgent unkey) */
         civ_bus_poll(&g_civ_bus, t_ms);
 
-        /* Acknowledge safe unkey ONLY if the urgent CI-V 1C 00 00 transmission SUCCEEDED.
-         * If retries exhausted (CIV_URGENT_FAILED), keep retrying and never authorize save/reboot. */
-        if (pending_unkey_ack_target != ack_seq) {
+        /* 5. Unconditionally retry failed urgent unkeys & confirm radio RX before acking */
+        if (g_c1_unkey_retry_active) {
             civ_urgent_status_t ustat = civ_bus_urgent_status(&g_civ_bus);
-            if (ustat == CIV_URGENT_SUCCEEDED) {
-                atomic_store_explicit(&g_force_unkey_ack_seq, pending_unkey_ack_target, memory_order_release);
-            } else if (ustat == CIV_URGENT_FAILED) {
+            if (ustat == CIV_URGENT_FAILED) {
                 civ_frame_t unkey;
-                ic9100_build_set_ptt(&unkey, g_cfg.civ_radio_addr, g_cfg.civ_ctrl_addr, false);
+                ic9100_build_set_ptt(&unkey, g_c1_radio_addr, g_c1_ctrl_addr, false);
+                g_c1_unkey_last_sent_ms = t_ms;
                 (void)civ_bus_send_urgent(&g_civ_bus, &unkey, 2u, t_ms);
+            } else if (ustat == CIV_URGENT_SUCCEEDED) {
+                if (!g_c1_unkey_confirm_needed || g_c1_unkey_radio_confirmed) {
+                    g_c1_unkey_retry_active = false;
+                    g_c1_unkey_confirm_needed = false;
+                    if (pending_unkey_ack_target != ack_seq) {
+                        ack_seq = pending_unkey_ack_target;
+                        atomic_store_explicit(&g_force_unkey_ack_seq, ack_seq, memory_order_release);
+                    }
+                } else if ((t_ms - g_c1_unkey_last_sent_ms) >= 120u) {
+                    civ_frame_t unkey;
+                    ic9100_build_set_ptt(&unkey, g_c1_radio_addr, g_c1_ctrl_addr, false);
+                    g_c1_unkey_last_sent_ms = t_ms;
+                    (void)civ_bus_send_urgent(&g_civ_bus, &unkey, 2u, t_ms);
+                }
             }
         }
 
+        /* 6. Process radio-observed PTT replies AFTER poll and BEFORE dequeuing commands */
+        if (g_c1_obs_ptt_valid) {
+            bool obs_on = g_c1_obs_ptt_on;
+            g_c1_obs_ptt_valid = false;
+            if (obs_on) {
+                if (tx_latched_off || !tx_watchdog_request_tx(&g_tx_wdg, true, t_ms)) {
+                    tx_latched_off = true;
+                    core1_force_emergency_unkey(t_ms, true, true);
+                } else {
+                    set_hw_ptt(true);
+                    hdx_audio_set_tx(&g_hdx, true);
+                    atomic_store_explicit(&g_tx_actual_atomic, true, memory_order_release);
+                }
+            } else {
+                if (!g_c1_unkey_retry_active &&
+                    pending_unkey_ack_target == ack_seq &&
+                    unkey_req_seq == last_unkey_req_seq) {
+                    tx_latched_off = false;
+                }
+                (void)tx_watchdog_request_tx(&g_tx_wdg, false, t_ms);
+                set_hw_ptt(false);
+                hdx_audio_set_tx(&g_hdx, false);
+                atomic_store_explicit(&g_tx_actual_atomic, false, memory_order_release);
+            }
+        }
+
+        /* 7. Forward normal queued CI-V commands only when bus is idle and unkey settled */
         if (!civ_bus_is_busy(&g_civ_bus) &&
-            pending_unkey_ack_target == atomic_load_explicit(&g_force_unkey_ack_seq, memory_order_relaxed)) {
+            !g_c1_unkey_retry_active &&
+            pending_unkey_ack_target == ack_seq) {
             civ_tx_item_t tx_item;
             if (spsc_ring_pop(&g_q_civ_to_radio, &tx_item)) {
                 bool ptt_on = false;
@@ -249,7 +286,7 @@ static void core1_entry(void) {
                         /* Authoritative TX gate: never forward CI-V PTT-ON if latched off or denied */
                         if (tx_latched_off || !tx_watchdog_request_tx(&g_tx_wdg, true, t_ms)) {
                             tx_latched_off = true;
-                            core1_force_emergency_unkey(t_ms, true);
+                            core1_force_emergency_unkey(t_ms, true, true);
                         } else {
                             set_hw_ptt(true);
                             hdx_audio_set_tx(&g_hdx, true);
@@ -262,6 +299,10 @@ static void core1_entry(void) {
                         set_hw_ptt(false);
                         hdx_audio_set_tx(&g_hdx, false);
                         atomic_store_explicit(&g_tx_actual_atomic, false, memory_order_release);
+                        g_c1_unkey_retry_active = true;
+                        g_c1_unkey_confirm_needed = false;
+                        g_c1_unkey_radio_confirmed = false;
+                        g_c1_unkey_last_sent_ms = t_ms;
                         (void)civ_bus_send_urgent(&g_civ_bus, &tx_item.frame, tx_item.preambles, t_ms);
                     }
                 } else {

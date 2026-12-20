@@ -38,6 +38,9 @@ static void __isr i2s_dma_irq_handler(void) {
     uint32_t mask = 1u << (uint)g_i2s->dma_rx_ch;
     if (dma_hw->ints0 & mask) {
         dma_hw->ints0 = mask;
+        if (g_i2s->frame_ready) {
+            g_i2s->dma_overruns++;
+        }
         uint8_t finished = g_i2s->active_buf;
         uint8_t next = finished ^ 1u;
         g_i2s->active_buf = next;
