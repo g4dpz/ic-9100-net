@@ -33,7 +33,8 @@ target_include_directories(ic9100_core PUBLIC
 )
 
 target_compile_options(ic9100_core PRIVATE
-    -Wall -Wextra -Wpedantic
+    -Wall -Wextra
+    $<$<BOOL:${IC9100_HOST_BUILD}>:-Wpedantic>
     $<$<COMPILE_LANGUAGE:C>:-Werror=implicit-function-declaration>
 )
 

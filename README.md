@@ -1,5 +1,7 @@
 # IC-9100 Ethernet CI-V & Half-Duplex Audio Interface
 
+[![CI](https://github.com/g4dpz/ic-9100-net/actions/workflows/ci.yml/badge.svg)](https://github.com/g4dpz/ic-9100-net/actions/workflows/ci.yml)
+
 Ethernet remote-control and half-duplex audio gateway for the **ICOM IC-9100** built on a **WIZnet W5500-EVB-Pico** (RP2040 + W5500).
 
 ## Features
